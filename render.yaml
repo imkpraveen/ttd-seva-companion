@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: ttd-seva-companion
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /api/health
+    envVars:
+      - key: TZ
+        value: Asia/Kolkata
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "3001"
+      - key: MONITOR_INTERVAL_MINUTES
+        value: "45"
