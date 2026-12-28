@@ -9,6 +9,7 @@ import { getDatabase } from './db/database.js';
 import { DistributedLockManager } from './db/firestoreAdmin.js';
 import { DataRepository } from './db/repository.js';
 import { attachCorrelationId } from './middleware/rateLimit.js';
+import { AccountSafetyLockManager } from './modules/AccountSafetyLockManager.js';
 import { AgentService } from './modules/AgentService.js';
 import { AnnouncementMonitor } from './modules/AnnouncementMonitor.js';
 import { BookingAssistant } from './modules/BookingAssistant.js';
@@ -69,7 +70,41 @@ export function createApp(customDbPath?: string) {
   );
 
   const workflowEngine = new BookingWorkflowEngine(repo);
-  const browserAgent = new CloudBrowserAgent(repo);
+  const safetyLocks = new AccountSafetyLockManager(repo, async (lock) => {
+    const profile = preferences.getDefaultProfile();
+    await notifications.notifyImmediate(
+      {
+        id: `safety-${lock.ttdAccountId}-${Date.now()}`,
+        serviceId: 'ttd-account-safety',
+        serviceName: `TTD Account Safety Lock (${lock.accountRole})`,
+        category: 'festival',
+        bookingMonth: 'Immediate',
+        releaseDate: null,
+        releaseTime: null,
+        releaseTimestampIst: null,
+        registrationDeadline: null,
+        paymentDeadline: null,
+        officialBookingUrl: lock.evidenceUrl,
+        sourceUrl: lock.evidenceUrl,
+        sourceName: 'TTD_ACCOUNT_SAFETY_LOCK',
+        language: 'en',
+        confirmationStatus: 'needs_verification',
+        title: `TTD_ACCOUNT_SAFETY_LOCK (${lock.accountRole})`,
+        rawText: lock.evidenceExcerpt,
+        lastCheckedAt: lock.triggeredAt,
+        confidenceScore: 1,
+        contentHash: `safety-${lock.ttdAccountId}-${lock.triggeredAt}`,
+        publishedAt: lock.triggeredAt,
+        createdAt: lock.triggeredAt,
+        updatedAt: lock.triggeredAt,
+      },
+      'announcement_detected',
+      `CRITICAL: TTD_ACCOUNT_SAFETY_LOCK Triggered (${lock.accountRole})`,
+      `Automation stopped immediately due to ${lock.trigger}. Manual review is required before resuming.`,
+      profile
+    );
+  });
+  const browserAgent = new CloudBrowserAgent(repo, { safetyLocks });
   const agent = new AgentService(monitor, preferences, notifications, history, services, memory, repo, ttdAccounts, workflowEngine, browserAgent);
 
   const app = express();

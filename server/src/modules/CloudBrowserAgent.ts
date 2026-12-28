@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import type { DataRepository } from '../db/repository.js';
 import { logger } from '../utils/logger.js';
 import {
+  AccountSafetyLockManager,
+  detectSafetyThreat,
+} from './AccountSafetyLockManager.js';
+import {
   createRemoteBrowserProviderFromEnv,
   redactSensitiveUrl,
   type RemoteBrowserProvider,
@@ -49,6 +53,7 @@ export interface CloudBrowserSession {
   providerSessionId: string | null;
   contextId: string | null;
   liveViewAvailable: boolean;
+  captchaHits?: number;
   status: BrowserSessionStatus;
   pauseReason: HumanPauseReason | null;
   pauseMessage: string | null;
@@ -129,16 +134,19 @@ export class CloudBrowserAgent {
   private readonly wsEndpoints = new Map<string, string>(); // Ephemeral in-memory only; never persisted to Firestore
   private readonly provider: RemoteBrowserProvider | null;
   private readonly cdpConnector?: CdpConnector;
+  readonly safetyLocks: AccountSafetyLockManager;
 
   constructor(
     private readonly repo: DataRepository,
     options?: {
       provider?: RemoteBrowserProvider | null;
       cdpConnector?: CdpConnector;
+      safetyLocks?: AccountSafetyLockManager;
     }
   ) {
     this.provider = options?.provider !== undefined ? options.provider : createRemoteBrowserProviderFromEnv();
     this.cdpConnector = options?.cdpConnector;
+    this.safetyLocks = options?.safetyLocks ?? new AccountSafetyLockManager(repo);
   }
 
   private async getOrCreateAccountContext(
@@ -171,6 +179,11 @@ export class CloudBrowserAgent {
     accountRole: AccountRole;
     targetUrl: string;
   }): Promise<CloudBrowserSession> {
+    if (await this.safetyLocks.isLocked(input.ownerId, input.ttdAccountId)) {
+      throw new Error(
+        `TTD_ACCOUNT_SAFETY_LOCK active for ${input.accountRole}. Automated browser sessions are blocked until manual review.`
+      );
+    }
     const id = crypto.randomUUID();
     const ts = nowIso();
     let mode: CloudBrowserSession['mode'] = 'http-dom-inspector';
@@ -348,8 +361,52 @@ export class CloudBrowserAgent {
     }
   }
 
+  private async handleSafetyThreat(
+    session: CloudBrowserSession,
+    target: string,
+    snapshot: BrowserDomSnapshot,
+    screenshotBase64: string | null,
+    trigger: Parameters<AccountSafetyLockManager['triggerLock']>[0]['trigger'],
+    reason: string
+  ): Promise<CloudBrowserSession> {
+    await this.safetyLocks.triggerLock({
+      ownerId: session.ownerId,
+      ttdAccountId: session.ttdAccountId,
+      accountRole: session.accountRole,
+      trigger,
+      httpStatus: snapshot.statusCode,
+      evidenceUrl: target,
+      evidenceExcerpt: snapshot.textExcerpt || reason,
+      workflowId: session.workflowId,
+    });
+    await this.closeLiveHandle(session.id);
+    if (this.provider && session.providerSessionId) {
+      await this.provider.closeSession(session.providerSessionId).catch(() => undefined);
+    }
+    const lockedSession: CloudBrowserSession = {
+      ...session,
+      mode: 'manual-handoff',
+      currentUrl: target,
+      status: 'MANUAL_HANDOFF',
+      liveViewAvailable: false,
+      pauseReason: 'USER_ACTION_REQUIRED',
+      pauseMessage: `TTD_ACCOUNT_SAFETY_LOCK (${trigger}): ${reason} Automation stopped immediately; manual review required before resuming.`,
+      lastDomSnapshot: snapshot,
+      lastScreenshotBase64: screenshotBase64,
+      updatedAt: nowIso(),
+      lastError: `TTD_ACCOUNT_SAFETY_LOCK:${trigger}`,
+    };
+    await this.persist(lockedSession);
+    return lockedSession;
+  }
+
   async navigateAndInspect(sessionId: string, url?: string): Promise<CloudBrowserSession> {
     const session = await this.requireSession(sessionId);
+    if (await this.safetyLocks.isLocked(session.ownerId, session.ttdAccountId)) {
+      throw new Error(
+        `TTD_ACCOUNT_SAFETY_LOCK active for ${session.accountRole}. Automated navigation is blocked until manual review.`
+      );
+    }
     if (session.status === 'MANUAL_HANDOFF') {
       return session;
     }
@@ -359,26 +416,27 @@ export class CloudBrowserAgent {
       const handle = await this.ensurePlaywrightHandle(session);
       if (handle) {
         const result = await handle.goto(target);
-        if (result.statusCode === 403 || result.statusCode === 429) {
-          const handoff: CloudBrowserSession = {
-            ...session,
-            mode: 'manual-handoff',
-            currentUrl: target,
-            status: 'MANUAL_HANDOFF',
-            pauseReason: 'USER_ACTION_REQUIRED',
-            pauseMessage: `Portal returned HTTP ${result.statusCode}. Switching to user-controlled manual handoff.`,
-            lastDomSnapshot: inspectHtmlForState(target, result.html, result.statusCode),
-            lastScreenshotBase64: result.screenshotBase64,
-            updatedAt: nowIso(),
-            lastError: `HTTP ${result.statusCode}`,
-          };
-          await this.persist(handoff);
-          return handoff;
-        }
         const snapshot = inspectHtmlForState(target, result.html, result.statusCode);
+        const captchaHits = (session.captchaHits ?? 0) + (snapshot.detectedPrompt === 'CAPTCHA_REQUIRED' ? 1 : 0);
+        const threat = detectSafetyThreat({
+          statusCode: result.statusCode,
+          plainText: snapshot.textExcerpt,
+          captchaCount: captchaHits,
+        });
+        if (threat) {
+          return this.handleSafetyThreat(
+            { ...session, captchaHits },
+            target,
+            snapshot,
+            result.screenshotBase64,
+            threat.trigger,
+            threat.reason
+          );
+        }
         const nextStatus: BrowserSessionStatus = snapshot.detectedPrompt ? 'PAUSED_FOR_HUMAN' : 'ACTIVE';
         const updated: CloudBrowserSession = {
           ...session,
+          captchaHits,
           currentUrl: target,
           status: nextStatus,
           pauseReason: snapshot.detectedPrompt,
@@ -394,7 +452,7 @@ export class CloudBrowserAgent {
         return updated;
       }
 
-      // HTTP DOM inspection fallback when no remote CDP provider is configured
+      // HTTP DOM inspection fallback when no remote CDP provider is configured (single request, zero retries)
       const response = await fetch(target, {
         headers: {
           'User-Agent': 'TTD-Seva-Companion/1.0 (Personal-Assistant; +https://ttd-seva-companion.cloud.run)',
@@ -404,26 +462,28 @@ export class CloudBrowserAgent {
       });
 
       const body = await response.text();
-      if (response.status === 403 || response.status === 429) {
-        const handoff: CloudBrowserSession = {
-          ...session,
-          mode: 'manual-handoff',
-          currentUrl: target,
-          status: 'MANUAL_HANDOFF',
-          pauseReason: 'USER_ACTION_REQUIRED',
-          pauseMessage: `Portal returned HTTP ${response.status}. Switching to user-controlled manual handoff.`,
-          lastDomSnapshot: inspectHtmlForState(target, body, response.status),
-          updatedAt: nowIso(),
-          lastError: `HTTP ${response.status}`,
-        };
-        await this.persist(handoff);
-        return handoff;
+      const snapshot = inspectHtmlForState(target, body, response.status);
+      const captchaHits = (session.captchaHits ?? 0) + (snapshot.detectedPrompt === 'CAPTCHA_REQUIRED' ? 1 : 0);
+      const threat = detectSafetyThreat({
+        statusCode: response.status,
+        plainText: snapshot.textExcerpt,
+        captchaCount: captchaHits,
+      });
+      if (threat) {
+        return this.handleSafetyThreat(
+          { ...session, captchaHits },
+          target,
+          snapshot,
+          null,
+          threat.trigger,
+          threat.reason
+        );
       }
 
-      const snapshot = inspectHtmlForState(target, body, response.status);
       const nextStatus: BrowserSessionStatus = snapshot.detectedPrompt ? 'PAUSED_FOR_HUMAN' : 'ACTIVE';
       const updated: CloudBrowserSession = {
         ...session,
+        captchaHits,
         currentUrl: target,
         status: nextStatus,
         pauseReason: snapshot.detectedPrompt,

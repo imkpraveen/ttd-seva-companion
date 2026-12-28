@@ -830,5 +830,44 @@ export function createApiRouter(modules: AppModules): Router {
     }
   });
 
+  // TTD Account Safety Lock inspection & explicit manual-review unlock
+  router.get('/ttd-accounts/:id/safety-lock', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.browserAgent) {
+      res.json({ locked: false });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    const lock = await modules.browserAgent.safetyLocks.getLock(ownerId, String(req.params.id));
+    res.json(lock ?? { locked: false, ttdAccountId: String(req.params.id) });
+  });
+
+  router.post('/ttd-accounts/:id/safety-lock/clear', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.browserAgent) {
+      res.status(404).json({ error: 'Safety lock manager unavailable' });
+      return;
+    }
+    const schema = z.object({
+      manualReviewConfirmed: z.boolean(),
+      reviewNotes: z.string().min(5).max(500),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    try {
+      const cleared = await modules.browserAgent.safetyLocks.clearLock({
+        ownerId,
+        ttdAccountId: String(req.params.id),
+        manualReviewConfirmed: parsed.data.manualReviewConfirmed,
+        reviewNotes: parsed.data.reviewNotes,
+      });
+      res.json(cleared);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Could not clear safety lock' });
+    }
+  });
+
   return router;
 }

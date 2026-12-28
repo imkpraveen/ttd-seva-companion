@@ -560,6 +560,11 @@ export class AnnouncementMonitor {
           },
         });
         clearTimeout(timer);
+        if (resp.status === 403 || resp.status === 429) {
+          const noRetryErr = new Error(`HTTP ${resp.status} from ${url} (no-retry policy)`);
+          (noRetryErr as Error & { noRetry?: boolean }).noRetry = true;
+          throw noRetryErr;
+        }
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status} from ${url}`);
         }
@@ -567,6 +572,9 @@ export class AnnouncementMonitor {
         return { html, status: resp.status };
       } catch (err) {
         lastErr = err;
+        if ((err as { noRetry?: boolean })?.noRetry) {
+          throw err;
+        }
         if (attempt < retries) {
           await new Promise((r) => setTimeout(r, 600 * attempt));
         }
