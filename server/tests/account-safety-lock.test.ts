@@ -109,6 +109,14 @@ test('TTD_ACCOUNT_SAFETY_LOCK: 403/429 zero-retry lock, restart persistence, 2-a
         }),
       /TTD_ACCOUNT_SAFETY_LOCK active for PRIMARY_ACCOUNT/
     );
+    await assert.rejects(
+      () => restartedBrowser.resumeAfterHuman(sPrimary.id),
+      /TTD_ACCOUNT_SAFETY_LOCK active for PRIMARY_ACCOUNT/
+    );
+    await assert.rejects(
+      () => restartedBrowser.reconnectSession(sPrimary.id, 'owner-1'),
+      /TTD_ACCOUNT_SAFETY_LOCK active for PRIMARY_ACCOUNT/
+    );
 
     // 5. Manual review is required before resuming
     await assert.rejects(

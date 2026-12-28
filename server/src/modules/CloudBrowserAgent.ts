@@ -289,6 +289,9 @@ export class CloudBrowserAgent {
     if (!session || session.ownerId !== ownerId) {
       throw new Error('Unauthorized or missing browser session');
     }
+    if (await this.safetyLocks.isLocked(session.ownerId, session.ttdAccountId)) {
+      throw new Error(`TTD_ACCOUNT_SAFETY_LOCK active for ${session.accountRole}. Live view blocked until manual review.`);
+    }
     if (session.status === 'EXPIRED' || session.status === 'CLOSED') {
       throw new Error(`Browser session is ${session.status}`);
     }
@@ -308,6 +311,9 @@ export class CloudBrowserAgent {
     const session = await this.getSession(sessionId);
     if (!session || session.ownerId !== ownerId) {
       throw new Error('Unauthorized or missing browser session');
+    }
+    if (await this.safetyLocks.isLocked(session.ownerId, session.ttdAccountId)) {
+      throw new Error(`TTD_ACCOUNT_SAFETY_LOCK active for ${session.accountRole}. Reconnection blocked until manual review.`);
     }
     if (session.status === 'EXPIRED' || session.status === 'CLOSED') {
       return session;
@@ -534,6 +540,11 @@ export class CloudBrowserAgent {
     options?: { verificationUrl?: string; notes?: string }
   ): Promise<CloudBrowserSession> {
     const session = await this.requireSession(sessionId);
+    if (await this.safetyLocks.isLocked(session.ownerId, session.ttdAccountId)) {
+      throw new Error(
+        `TTD_ACCOUNT_SAFETY_LOCK active for ${session.accountRole}. Resume is blocked until manual review.`
+      );
+    }
     const updated: CloudBrowserSession = {
       ...session,
       status: 'ACTIVE',
