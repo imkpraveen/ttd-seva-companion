@@ -95,7 +95,10 @@ export class DataRepository {
           .get();
         return snap.docs.map((d) => d.data() as T);
       } catch (err) {
-        logger.warn('Firestore listBookingSessions fallback to SQLite', { error: String(err) });
+        logger.error('Firestore listBookingSessions query failed', { error: String(err), ownerId });
+        if (config.isProduction && config.useFirestore) {
+          throw err;
+        }
       }
     }
     const rows = this.db
@@ -289,7 +292,10 @@ export class DataRepository {
       }
       return docs.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
     } catch (err) {
-      logger.warn('Firestore listBookingRecords fallback', { error: String(err) });
+      logger.error('Firestore listBookingRecords query failed', { error: String(err) });
+      if (config.isProduction && config.useFirestore) {
+        throw err;
+      }
       return null;
     }
   }

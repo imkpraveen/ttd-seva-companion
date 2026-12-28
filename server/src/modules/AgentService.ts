@@ -658,7 +658,7 @@ export class AgentService {
       }
       case 'getBookingHistory': {
         const args = z.object({ ttdAccountId: z.string().optional(), status: z.string().optional() }).parse(rawArgs || {});
-        return this.history.listBookings(args.status, args.ttdAccountId);
+        return await this.history.listBookingsAsync(args.status, args.ttdAccountId);
       }
       case 'createReleaseMonitor': {
         const args = z.object({ serviceId: z.string().min(1) }).parse(rawArgs);

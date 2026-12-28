@@ -301,3 +301,94 @@ test('E2E Agentic TTD Booking: all 16 scenarios with mocked TTD portal', async (
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('P0 Regression: AgentService.getBookingHistory and listWorkflows recover Firestore state after simulated restart', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttd-p0-reg-'));
+  const freshDbPath = path.join(tmpDir, 'fresh-after-restart.db');
+  try {
+    const db = getDatabase(freshDbPath); // Fresh empty SQLite simulating Cloud Run instance restart
+    const repo = new DataRepository(db);
+
+    const firestoreRecords = [
+      {
+        id: 'rec-fs-1',
+        ttdAccountId: 'acct-primary',
+        ttdAccountName: 'Primary TTD',
+        serviceId: 'suprabhatam',
+        serviceName: 'Suprabhatam',
+        bookingReference: 'TTD-FS-7712',
+        darshanOrSevaDate: '2027-04-15',
+        pilgrimCount: 2,
+        status: 'confirmed',
+        paymentStatus: 'paid',
+        officialUrl: 'https://ttdevasthanams.ap.gov.in/',
+        updatedAt: '2027-03-01T10:00:00+05:30',
+      },
+    ];
+    const firestoreWorkflows = [
+      {
+        workflowId: 'wf-fs-1',
+        ownerId: 'owner-fs-1',
+        ttdAccountId: 'acct-primary',
+        serviceId: 'suprabhatam',
+        serviceName: 'Suprabhatam',
+        state: 'CONFIRMED',
+        bookingReference: 'TTD-FS-7712',
+        updatedAt: '2027-03-01T10:00:00+05:30',
+      },
+    ];
+
+    // Stub Firestore-first methods on DataRepository to verify production paths do not fall back to empty SQLite
+    repo.listBookingRecordsFirestore = async (_statusFilter?: string, ttdAccountId?: string) =>
+      ttdAccountId ? firestoreRecords.filter((r) => r.ttdAccountId === ttdAccountId) : firestoreRecords;
+    repo.listBookingSessions = async <T>(ownerId: string): Promise<T[]> =>
+      firestoreWorkflows.filter((w) => w.ownerId === ownerId) as unknown as T[];
+
+    const sources = new SourceVerificationManager(db, repo);
+    const monitor = new AnnouncementMonitor(db, sources, undefined, repo);
+    const preferences = new UserPreferenceManager(db, undefined, repo);
+    const notifications = new NotificationManager(db, repo);
+    const history = new BookingHistoryManager(db, repo);
+    const services = new ServiceCatalogueManager(db);
+    const memory = new MemoryManager(repo);
+    const accountsMgr = new TTDAccountManager(db);
+    const workflowEngine = new BookingWorkflowEngine(repo);
+    const browserAgent = new CloudBrowserAgent(repo);
+    const agent = new AgentService(
+      monitor,
+      preferences,
+      notifications,
+      history,
+      services,
+      memory,
+      repo,
+      accountsMgr,
+      workflowEngine,
+      browserAgent
+    );
+
+    // P0-2: AgentService.getBookingHistory must return Firestore records even with empty SQLite, and isolate accounts
+    const primaryHistory = (await agent.executeToolCall(
+      'getBookingHistory',
+      { ttdAccountId: 'acct-primary' },
+      'owner-fs-1'
+    )) as Array<{ bookingReference: string }>;
+    const secondaryHistory = (await agent.executeToolCall(
+      'getBookingHistory',
+      { ttdAccountId: 'acct-secondary' },
+      'owner-fs-1'
+    )) as Array<{ bookingReference: string }>;
+
+    assert.equal(primaryHistory.length, 1);
+    assert.equal(primaryHistory[0].bookingReference, 'TTD-FS-7712');
+    assert.equal(secondaryHistory.length, 0);
+
+    // P0-1: BookingWorkflowEngine.listWorkflows recovers workflows from Firestore after restart
+    const workflows = await workflowEngine.listWorkflows('owner-fs-1');
+    assert.equal(workflows.length, 1);
+    assert.equal(workflows[0].workflowId, 'wf-fs-1');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

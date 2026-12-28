@@ -13,7 +13,7 @@ export class BookingHistoryManager {
   async listBookingsAsync(statusFilter?: string, ttdAccountId?: string): Promise<BookingRecord[]> {
     if (this.repo) {
       const fsDocs = await this.repo.listBookingRecordsFirestore(statusFilter, ttdAccountId);
-      if (fsDocs && fsDocs.length > 0) {
+      if (fsDocs !== null) {
         return fsDocs as unknown as BookingRecord[];
       }
     }
