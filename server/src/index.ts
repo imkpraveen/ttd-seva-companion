@@ -31,35 +31,40 @@ export function createApp(customDbPath?: string) {
   const repo = new DataRepository(db);
   const lockManager = new DistributedLockManager(db);
   const services = new ServiceCatalogueManager(db);
-  const sources = new SourceVerificationManager(db);
-  const preferences = new UserPreferenceManager(db);
+  const sources = new SourceVerificationManager(db, repo);
+  const preferences = new UserPreferenceManager(db, undefined, repo);
   const notifications = new NotificationManager(db, repo);
   const history = new BookingHistoryManager(db, repo);
   const assistant = new BookingAssistant(history, repo);
   const memory = new MemoryManager(repo);
   const ttdAccounts = new TTDAccountManager(db);
 
-  const monitor = new AnnouncementMonitor(db, sources, (event) => {
-    const profile = preferences.getDefaultProfile();
-    notifications.scheduleRemindersForRelease(event.release, profile);
-    if (event.type === 'changed') {
-      notifications.notifyImmediate(
-        event.release,
-        'schedule_changed',
-        `Schedule Changed – ${event.release.serviceName}`,
-        `${event.release.changeNote || 'TTD updated the release schedule.'} New time: ${event.release.releaseDate || 'TBD'} ${event.release.releaseTime || ''} IST.`,
-        profile
-      );
-    } else if (event.release.confirmationStatus === 'confirmed') {
-      notifications.notifyImmediate(
-        event.release,
-        'announcement_detected',
-        `Official TTD Release Confirmed – ${event.release.serviceName}`,
-        `Official announcement detected for ${event.release.bookingMonth}: ${event.release.releaseDate} at ${event.release.releaseTime} IST.`,
-        profile
-      );
-    }
-  });
+  const monitor = new AnnouncementMonitor(
+    db,
+    sources,
+    (event) => {
+      const profile = preferences.getDefaultProfile();
+      notifications.scheduleRemindersForRelease(event.release, profile);
+      if (event.type === 'changed') {
+        notifications.notifyImmediate(
+          event.release,
+          'schedule_changed',
+          `Schedule Changed – ${event.release.serviceName}`,
+          `${event.release.changeNote || 'TTD updated the release schedule.'} New time: ${event.release.releaseDate || 'TBD'} ${event.release.releaseTime || ''} IST.`,
+          profile
+        );
+      } else if (event.release.confirmationStatus === 'confirmed') {
+        notifications.notifyImmediate(
+          event.release,
+          'announcement_detected',
+          `Official TTD Release Confirmed – ${event.release.serviceName}`,
+          `Official announcement detected for ${event.release.bookingMonth}: ${event.release.releaseDate} at ${event.release.releaseTime} IST.`,
+          profile
+        );
+      }
+    },
+    repo
+  );
 
   const agent = new AgentService(monitor, preferences, notifications, history, services, memory, repo, ttdAccounts);
 

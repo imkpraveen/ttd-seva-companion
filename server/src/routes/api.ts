@@ -146,16 +146,16 @@ export function createApiRouter(modules: AppModules): Router {
   });
 
   // Releases & Monitoring (all protected by single-owner auth)
-  router.get('/releases', requireFirebaseAuth, (req, res) => {
+  router.get('/releases', requireFirebaseAuth, async (req, res) => {
     const category = typeof req.query.category === 'string' ? req.query.category : undefined;
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
     const search = typeof req.query.search === 'string' ? req.query.search : undefined;
-    res.json(modules.monitor.listAnnouncements({ category, status, search }));
+    res.json(await modules.monitor.listAnnouncementsAsync({ category, status, search }));
   });
 
-  router.get('/releases/history', requireFirebaseAuth, (req, res) => {
+  router.get('/releases/history', requireFirebaseAuth, async (req, res) => {
     const releaseId = typeof req.query.releaseId === 'string' ? req.query.releaseId : undefined;
-    res.json(modules.monitor.getReleaseHistory(releaseId));
+    res.json(modules.repo ? await modules.repo.listReleaseHistory(releaseId) : modules.monitor.getReleaseHistory(releaseId));
   });
 
   router.post('/releases/:id/verify', requireFirebaseAuth, (req, res) => {
@@ -216,13 +216,13 @@ export function createApiRouter(modules: AppModules): Router {
   });
 
   // Source Verification
-  router.get('/sources', requireFirebaseAuth, (_req, res) => {
-    res.json(modules.sources.listSources());
+  router.get('/sources', requireFirebaseAuth, async (_req, res) => {
+    res.json(await modules.sources.listSourcesAsync());
   });
 
   // Profiles & Preferences
-  router.get('/profiles', requireFirebaseAuth, (_req, res) => {
-    res.json(modules.preferences.listProfiles());
+  router.get('/profiles', requireFirebaseAuth, async (_req, res) => {
+    res.json(await modules.preferences.listProfilesAsync());
   });
 
   router.post('/profiles', requireFirebaseAuth, (req, res) => {
@@ -310,8 +310,8 @@ export function createApiRouter(modules: AppModules): Router {
   });
 
   // Notifications & SSE Stream
-  router.get('/notifications', requireFirebaseAuth, (_req, res) => {
-    res.json(modules.notifications.listNotifications());
+  router.get('/notifications', requireFirebaseAuth, async (_req, res) => {
+    res.json(await modules.notifications.listNotificationsAsync());
   });
 
   router.get('/notifications/stream', requireFirebaseAuth, (req, res) => {
@@ -367,8 +367,8 @@ export function createApiRouter(modules: AppModules): Router {
     res.json(updated);
   });
 
-  router.get('/settings/notifications', requireFirebaseAuth, (_req, res) => {
-    res.json(modules.notifications.getSettings());
+  router.get('/settings/notifications', requireFirebaseAuth, async (_req, res) => {
+    res.json(await modules.notifications.getSettingsAsync());
   });
 
   router.put('/settings/notifications', requireFirebaseAuth, (req, res) => {

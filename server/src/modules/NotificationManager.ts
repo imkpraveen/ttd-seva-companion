@@ -47,6 +47,16 @@ export class NotificationManager {
     return () => this.listeners.delete(listener);
   }
 
+  async getSettingsAsync(): Promise<NotificationSettings> {
+    if (this.repo) {
+      const fsSettings = await this.repo.getNotificationSettingsFirestore();
+      if (fsSettings) {
+        return { ...DEFAULT_SETTINGS, ...(fsSettings as Partial<NotificationSettings>) };
+      }
+    }
+    return this.getSettings();
+  }
+
   getSettings(): NotificationSettings {
     const row = this.db
       .prepare(`SELECT value_json FROM app_settings WHERE key = 'notification_settings'`)
@@ -65,6 +75,7 @@ export class NotificationManager {
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
       )
       .run(JSON.stringify(merged), nowIstIso());
+    this.repo?.saveNotificationSettingsFirestore(merged as unknown as Record<string, unknown>).catch(() => undefined);
     return merged;
   }
 
@@ -192,6 +203,16 @@ export class NotificationManager {
     return dispatched;
   }
 
+  async listNotificationsAsync(limit: number = 50): Promise<NotificationItem[]> {
+    if (this.repo) {
+      const fsDocs = await this.repo.listNotificationsFirestore(limit);
+      if (fsDocs && fsDocs.length > 0) {
+        return fsDocs as unknown as NotificationItem[];
+      }
+    }
+    return this.listNotifications(limit);
+  }
+
   listNotifications(limit: number = 50): NotificationItem[] {
     const rows = this.db
       .prepare(`SELECT * FROM notifications ORDER BY scheduled_for DESC, created_at DESC LIMIT ?`)
@@ -217,7 +238,11 @@ export class NotificationManager {
     const row = this.db.prepare(`SELECT * FROM notifications WHERE id = ?`).get(id) as
       | Record<string, unknown>
       | undefined;
-    return row ? this.mapRow(row) : null;
+    const updated = row ? this.mapRow(row) : null;
+    if (updated) {
+      this.repo?.saveNotificationFirestore(updated as unknown as Record<string, unknown> & { id: string }).catch(() => undefined);
+    }
+    return updated;
   }
 
   private createIfNew(input: {
@@ -257,9 +282,11 @@ export class NotificationManager {
         now
       );
 
-    return this.mapRow(
+    const created = this.mapRow(
       this.db.prepare(`SELECT * FROM notifications WHERE id = ?`).get(id) as Record<string, unknown>
     );
+    this.repo?.saveNotificationFirestore(created as unknown as Record<string, unknown> & { id: string }).catch(() => undefined);
+    return created;
   }
 
   private async dispatch(item: NotificationItem, profile?: BookingProfile | null): Promise<boolean> {

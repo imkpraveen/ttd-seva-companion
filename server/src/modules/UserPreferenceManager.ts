@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { DataRepository } from '../db/repository.js';
 import { BookingProfile } from '../types/domain.js';
 import { LocalEncryption, localEncryption } from '../utils/encryption.js';
 import { nowIstIso } from '../utils/timezone.js';
@@ -38,8 +39,28 @@ interface EncryptedProfileData {
 export class UserPreferenceManager {
   constructor(
     private readonly db: DatabaseSync,
-    private readonly encryption: LocalEncryption = localEncryption
+    private readonly encryption: LocalEncryption = localEncryption,
+    private readonly repo?: DataRepository
   ) {}
+
+  async listProfilesAsync(): Promise<BookingProfile[]> {
+    if (this.repo) {
+      const fsDocs = await this.repo.listDevoteeProfilesFirestore();
+      if (fsDocs && fsDocs.length > 0) {
+        return fsDocs.map((d) => ({
+          ...(JSON.parse(this.encryption.decrypt(String(d.encryptedPayload))) as EncryptedProfileData),
+          id: String(d.id),
+          profileName: String(d.profileName),
+          isDefault: Boolean(d.isDefault),
+          consentGiven: Boolean(d.consentGiven),
+          consentTimestamp: d.consentTimestamp ? String(d.consentTimestamp) : null,
+          createdAt: String(d.createdAt),
+          updatedAt: String(d.updatedAt),
+        }));
+      }
+    }
+    return this.listProfiles();
+  }
 
   listProfiles(): BookingProfile[] {
     const rows = this.db
@@ -133,11 +154,25 @@ export class UserPreferenceManager {
         );
     }
 
-    return this.getProfileById(id)!;
+    const saved = this.getProfileById(id)!;
+    this.repo
+      ?.saveDevoteeProfileFirestore({
+        id: saved.id,
+        profileName: saved.profileName,
+        isDefault: saved.isDefault,
+        consentGiven: saved.consentGiven,
+        consentTimestamp: saved.consentTimestamp,
+        encryptedPayload,
+        createdAt: saved.createdAt,
+        updatedAt: saved.updatedAt,
+      })
+      .catch(() => undefined);
+    return saved;
   }
 
   deleteProfile(id: string): boolean {
     const res = this.db.prepare(`DELETE FROM booking_profiles WHERE id = ?`).run(id);
+    this.repo?.deleteDevoteeProfileFirestore(id).catch(() => undefined);
     return res.changes > 0;
   }
 

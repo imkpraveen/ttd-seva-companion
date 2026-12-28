@@ -408,4 +408,142 @@ export class DataRepository {
     }
     return this.db.prepare(`SELECT * FROM notification_history ORDER BY recorded_at DESC LIMIT ?`).all(limit) as Array<Record<string, unknown>>;
   }
+
+  // --- Release History (Firestore-first) ---
+  async recordReleaseHistory(entry: {
+    id: string;
+    releaseId: string;
+    previousReleaseDate: string | null;
+    previousReleaseTime: string | null;
+    newReleaseDate: string | null;
+    newReleaseTime: string | null;
+    changeSummary: string;
+    detectedAt: string;
+  }): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO release_history (
+          id, release_id, previous_release_date, previous_release_time, new_release_date, new_release_time, change_summary, detected_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        entry.id,
+        entry.releaseId,
+        entry.previousReleaseDate,
+        entry.previousReleaseTime,
+        entry.newReleaseDate,
+        entry.newReleaseTime,
+        entry.changeSummary,
+        entry.detectedAt
+      );
+    const fs = this.getFirestore();
+    if (fs) {
+      await fs.collection('releaseHistory').doc(entry.id).set(entry).catch(() => undefined);
+    }
+  }
+
+  async listReleaseHistory(releaseId?: string): Promise<Array<Record<string, unknown>>> {
+    const fs = this.getFirestore();
+    if (fs) {
+      try {
+        let q: FirebaseFirestore.Query = fs.collection('releaseHistory');
+        if (releaseId) q = q.where('releaseId', '==', releaseId);
+        const snap = await q.limit(50).get();
+        return snap.docs.map((d) => d.data() as Record<string, unknown>);
+      } catch {
+        // fallback
+      }
+    }
+    if (releaseId) {
+      return this.db
+        .prepare(`SELECT * FROM release_history WHERE release_id = ? ORDER BY detected_at DESC`)
+        .all(releaseId) as Array<Record<string, unknown>>;
+    }
+    return this.db.prepare(`SELECT * FROM release_history ORDER BY detected_at DESC LIMIT 50`).all() as Array<Record<string, unknown>>;
+  }
+
+  // --- Notifications Queue & Preferences (Firestore-first) ---
+  async saveNotificationFirestore(item: Record<string, unknown> & { id: string }): Promise<void> {
+    const fs = this.getFirestore();
+    if (fs) {
+      await fs.collection('notifications').doc(item.id).set(item, { merge: true }).catch(() => undefined);
+    }
+  }
+
+  async listNotificationsFirestore(limit: number = 50): Promise<Array<Record<string, unknown>> | null> {
+    const fs = this.getFirestore();
+    if (!fs) return null;
+    try {
+      const snap = await fs.collection('notifications').limit(limit).get();
+      return snap.docs
+        .map((d) => d.data() as Record<string, unknown>)
+        .sort((a, b) => String(b.scheduledFor || '').localeCompare(String(a.scheduledFor || '')));
+    } catch {
+      return null;
+    }
+  }
+
+  async saveNotificationSettingsFirestore(settings: Record<string, unknown>): Promise<void> {
+    const fs = this.getFirestore();
+    if (fs) {
+      await fs.collection('notificationPreferences').doc('singleton').set(settings, { merge: true }).catch(() => undefined);
+    }
+  }
+
+  async getNotificationSettingsFirestore(): Promise<Record<string, unknown> | null> {
+    const fs = this.getFirestore();
+    if (!fs) return null;
+    try {
+      const snap = await fs.collection('notificationPreferences').doc('singleton').get();
+      return snap.exists ? (snap.data() as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // --- Devotee Profiles (Firestore-first) ---
+  async saveDevoteeProfileFirestore(profile: Record<string, unknown> & { id: string }): Promise<void> {
+    const fs = this.getFirestore();
+    if (fs) {
+      await fs.collection('devoteeProfiles').doc(profile.id).set(profile, { merge: true }).catch(() => undefined);
+    }
+  }
+
+  async listDevoteeProfilesFirestore(): Promise<Array<Record<string, unknown>> | null> {
+    const fs = this.getFirestore();
+    if (!fs) return null;
+    try {
+      const snap = await fs.collection('devoteeProfiles').get();
+      return snap.docs.map((d) => d.data() as Record<string, unknown>);
+    } catch {
+      return null;
+    }
+  }
+
+  async deleteDevoteeProfileFirestore(id: string): Promise<void> {
+    const fs = this.getFirestore();
+    if (fs) {
+      await fs.collection('devoteeProfiles').doc(id).delete().catch(() => undefined);
+    }
+  }
+
+  // --- Source Checks (Firestore-first) ---
+  async saveSourceCheckFirestore(status: Record<string, unknown> & { sourceUrl: string }): Promise<void> {
+    const fs = this.getFirestore();
+    if (fs) {
+      const docId = Buffer.from(status.sourceUrl).toString('base64url');
+      await fs.collection('sourceChecks').doc(docId).set(status, { merge: true }).catch(() => undefined);
+    }
+  }
+
+  async listSourceChecksFirestore(): Promise<Array<Record<string, unknown>> | null> {
+    const fs = this.getFirestore();
+    if (!fs) return null;
+    try {
+      const snap = await fs.collection('sourceChecks').get();
+      return snap.docs.map((d) => d.data() as Record<string, unknown>);
+    } catch {
+      return null;
+    }
+  }
 }

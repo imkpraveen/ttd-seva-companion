@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { DataRepository } from '../db/repository.js';
 import { SourceCheckStatus } from '../types/domain.js';
 import { nowIstIso } from '../utils/timezone.js';
 
@@ -18,7 +19,10 @@ export const OFFICIAL_TTD_SOURCES = [
 ];
 
 export class SourceVerificationManager {
-  constructor(private readonly db: DatabaseSync) {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly repo?: DataRepository
+  ) {
     this.seedSources();
   }
 
@@ -58,6 +62,18 @@ export class SourceVerificationManager {
         status.itemsFound,
         status.errorMessage || null
       );
+
+    this.repo?.saveSourceCheckFirestore(status as unknown as Record<string, unknown> & { sourceUrl: string }).catch(() => undefined);
+  }
+
+  async listSourcesAsync(): Promise<SourceCheckStatus[]> {
+    if (this.repo) {
+      const fsDocs = await this.repo.listSourceChecksFirestore();
+      if (fsDocs && fsDocs.length > 0) {
+        return fsDocs as unknown as SourceCheckStatus[];
+      }
+    }
+    return this.listSources();
   }
 
   listSources(): SourceCheckStatus[] {

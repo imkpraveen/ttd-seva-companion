@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import * as cheerio from 'cheerio';
 import { config } from '../config/env.js';
+import { DataRepository } from '../db/repository.js';
 import { ReleaseAnnouncement, WorkerHealth } from '../types/domain.js';
 import { logger } from '../utils/logger.js';
 import { buildIstTimestamp, nowIstIso } from '../utils/timezone.js';
@@ -29,7 +30,8 @@ export class AnnouncementMonitor {
   constructor(
     private readonly db: DatabaseSync,
     private readonly sourceManager: SourceVerificationManager,
-    private readonly onReleaseEvent?: (event: { type: 'new' | 'changed'; release: ReleaseAnnouncement }) => void
+    private readonly onReleaseEvent?: (event: { type: 'new' | 'changed'; release: ReleaseAnnouncement }) => void,
+    private readonly repo?: DataRepository
   ) {
     this.seedBaselineTentativeSchedule();
   }
@@ -447,6 +449,28 @@ export class AnnouncementMonitor {
     >[];
   }
 
+  async listAnnouncementsAsync(filter?: { category?: string; status?: string; search?: string }): Promise<ReleaseAnnouncement[]> {
+    if (this.repo) {
+      const fsDocs = await this.repo.listAnnouncementsFirestore();
+      if (fsDocs && fsDocs.length > 0) {
+        let items = fsDocs as unknown as ReleaseAnnouncement[];
+        if (filter?.category && filter.category !== 'all') items = items.filter((r) => r.category === filter.category);
+        if (filter?.status && filter.status !== 'all') items = items.filter((r) => r.confirmationStatus === filter.status);
+        if (filter?.search) {
+          const q = filter.search.toLowerCase();
+          items = items.filter(
+            (r) =>
+              r.serviceName.toLowerCase().includes(q) ||
+              r.title.toLowerCase().includes(q) ||
+              r.bookingMonth.toLowerCase().includes(q)
+          );
+        }
+        return items.sort((a, b) => String(a.releaseDate || '').localeCompare(String(b.releaseDate || '')));
+      }
+    }
+    return this.listAnnouncements(filter);
+  }
+
   private insertAnnouncement(a: ReleaseAnnouncement): void {
     this.db
       .prepare(
@@ -483,6 +507,7 @@ export class AnnouncementMonitor {
         a.createdAt,
         a.updatedAt
       );
+    this.repo?.saveAnnouncementFirestore(a as unknown as Record<string, unknown> & { id: string }).catch(() => undefined);
   }
 
   private mapRow(r: Record<string, unknown>): ReleaseAnnouncement {
