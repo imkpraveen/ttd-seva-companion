@@ -172,6 +172,14 @@ export const api = {
     }),
   getBrowserSession: (sessionId: string) =>
     request<CloudBrowserSessionInfo>(`/api/browser-sessions/${sessionId}`),
+  getBrowserLiveView: (sessionId: string) =>
+    request<{ sessionId: string; accountRole: string; liveViewUrl: string; expiresAt: string }>(
+      `/api/browser-sessions/${sessionId}/live-view`
+    ),
+  reconnectBrowserSession: (sessionId: string) =>
+    request<CloudBrowserSessionInfo>(`/api/browser-sessions/${sessionId}/reconnect`, {
+      method: 'POST',
+    }),
 };
 
 export interface AgenticWorkflow {
@@ -196,12 +204,15 @@ export interface AgenticWorkflow {
 
 export interface CloudBrowserSessionInfo {
   id: string;
+  accountRole: string;
   mode: string;
+  providerName: string | null;
+  liveViewAvailable: boolean;
   status: string;
   pauseReason: string | null;
   pauseMessage: string | null;
   currentUrl: string;
-  remoteStreamUrl: string | null;
+  expiresAt: string;
   lastScreenshotBase64: string | null;
   lastDomSnapshot: {
     title: string;

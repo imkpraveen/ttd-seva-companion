@@ -41,6 +41,9 @@ export const AgenticBookingView: React.FC<Props> = ({ services, accounts, onRefr
   const [workflows, setWorkflows] = useState<AgenticWorkflow[]>([]);
   const [selectedWf, setSelectedWf] = useState<AgenticWorkflow | null>(null);
   const [browserSession, setBrowserSession] = useState<CloudBrowserSessionInfo | null>(null);
+  const [liveViewUrl, setLiveViewUrl] = useState<string | null>(null);
+  const [liveViewExpiresAt, setLiveViewExpiresAt] = useState<string | null>(null);
+  const [showEmbeddedLiveView, setShowEmbeddedLiveView] = useState(false);
 
   const [serviceId, setServiceId] = useState(services[0]?.id || 'suprabhatam');
   const [ttdAccountId, setTtdAccountId] = useState(accounts[0]?.id || '');
@@ -84,12 +87,42 @@ export const AgenticBookingView: React.FC<Props> = ({ services, accounts, onRefr
     const sId = sessionId ?? updated?.browserSessionId;
     if (sId) {
       try {
-        setBrowserSession(await api.getBrowserSession(sId));
+        const s = await api.getBrowserSession(sId);
+        setBrowserSession(s);
       } catch {
         setBrowserSession(null);
       }
     }
   }, []);
+
+  const handleLoadLiveView = async (sessionId: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const lv = await api.getBrowserLiveView(sessionId);
+      setLiveViewUrl(lv.liveViewUrl);
+      setLiveViewExpiresAt(lv.expiresAt);
+      setShowEmbeddedLiveView(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load short-lived live view');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReconnect = async (sessionId: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const s = await api.reconnectBrowserSession(sessionId);
+      setBrowserSession(s);
+      setInfo(`Session ${s.status === 'EXPIRED' ? 'expired' : 'reconnected'} (${s.status}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not reconnect session');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleCreateWorkflow = async () => {
     setBusy(true);
@@ -251,19 +284,53 @@ export const AgenticBookingView: React.FC<Props> = ({ services, accounts, onRefr
             </Stack>
 
             {browserSession && (
-              <Alert severity={browserSession.status === 'PAUSED_FOR_HUMAN' || browserSession.status === 'MANUAL_HANDOFF' ? 'warning' : 'info'} sx={{ mb: 2 }}>
+              <Alert severity={browserSession.status === 'PAUSED_FOR_HUMAN' || browserSession.status === 'MANUAL_HANDOFF' || browserSession.status === 'EXPIRED' ? 'warning' : 'info'} sx={{ mb: 2 }}>
                 <Typography variant="body2" fontWeight={600}>
-                  Browser Session ({browserSession.mode}) — Status: {browserSession.status}
+                  Browser Session ({browserSession.accountRole} • {browserSession.mode}) — Status: {browserSession.status}
                   {browserSession.pauseReason ? ` • ${browserSession.pauseReason}` : ''}
                 </Typography>
+                <Typography variant="caption" display="block" color="text.secondary">
+                  Expires: {new Date(browserSession.expiresAt).toLocaleTimeString()}
+                  {browserSession.providerName ? ` • Provider: ${browserSession.providerName}` : ''}
+                </Typography>
                 {browserSession.pauseMessage && (
-                  <Typography variant="caption" display="block">{browserSession.pauseMessage}</Typography>
+                  <Typography variant="caption" display="block" sx={{ mt: 0.5 }}>{browserSession.pauseMessage}</Typography>
                 )}
-                <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
-                  <Button size="small" variant="outlined" startIcon={<Launch />} href={browserSession.remoteStreamUrl || browserSession.currentUrl} target="_blank" rel="noreferrer">
-                    Open Official Portal / Session
+                <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ mt: 1.5 }} flexWrap="wrap" useFlexGap>
+                  {browserSession.liveViewAvailable && (
+                    <Button size="small" variant="contained" color="primary" startIcon={<OpenInBrowser />} disabled={busy} onClick={() => void handleLoadLiveView(browserSession.id)}>
+                      {showEmbeddedLiveView ? 'Refresh Live View' : 'Open Interactive Live View'}
+                    </Button>
+                  )}
+                  <Button size="small" variant="outlined" startIcon={<Refresh />} disabled={busy} onClick={() => void handleReconnect(browserSession.id)}>
+                    Reconnect Session
+                  </Button>
+                  <Button size="small" variant="outlined" startIcon={<Launch />} href={liveViewUrl || browserSession.currentUrl} target="_blank" rel="noreferrer">
+                    Open in New Tab
                   </Button>
                 </Stack>
+
+                {showEmbeddedLiveView && liveViewUrl && (
+                  <Box sx={{ mt: 2 }}>
+                    <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.5 }}>
+                      Interactive Cloud Browser (short-lived access expires {liveViewExpiresAt ? new Date(liveViewExpiresAt).toLocaleTimeString() : 'soon'}). Complete OTP / CAPTCHA / Payment directly below, then click Resume.
+                    </Typography>
+                    <Box
+                      component="iframe"
+                      src={liveViewUrl}
+                      title="TTD Remote Cloud Browser Live View"
+                      allow="clipboard-read; clipboard-write"
+                      sx={{
+                        width: '100%',
+                        height: { xs: 420, sm: 520 },
+                        border: '1px solid rgba(0,0,0,0.2)',
+                        borderRadius: 1,
+                        backgroundColor: '#fff',
+                      }}
+                    />
+                  </Box>
+                )}
+
                 {browserSession.lastScreenshotBase64 && (
                   <Box component="img" src={`data:image/png;base64,${browserSession.lastScreenshotBase64}`} alt="Cloud Browser Snapshot" sx={{ mt: 1.5, maxWidth: '100%', maxHeight: 240, borderRadius: 1, border: '1px solid rgba(0,0,0,0.12)' }} />
                 )}

@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import type { DataRepository } from '../db/repository.js';
 import { logger } from '../utils/logger.js';
+import {
+  createRemoteBrowserProviderFromEnv,
+  redactSensitiveUrl,
+  type RemoteBrowserProvider,
+} from './RemoteBrowserProvider.js';
 
 export type HumanPauseReason =
   | 'AUTHENTICATION_REQUIRED'
@@ -39,7 +44,11 @@ export interface CloudBrowserSession {
   workflowId: string;
   ttdAccountId: string;
   accountRole: AccountRole;
-  mode: 'playwright-cdp' | 'playwright-local' | 'http-dom-inspector' | 'manual-handoff';
+  mode: 'playwright-remote-cdp' | 'playwright-local' | 'http-dom-inspector' | 'manual-handoff';
+  providerName: string | null;
+  providerSessionId: string | null;
+  contextId: string | null;
+  liveViewAvailable: boolean;
   status: BrowserSessionStatus;
   pauseReason: HumanPauseReason | null;
   pauseMessage: string | null;
@@ -47,7 +56,6 @@ export interface CloudBrowserSession {
   targetUrl: string;
   lastScreenshotBase64: string | null;
   lastDomSnapshot: BrowserDomSnapshot | null;
-  remoteStreamUrl: string | null;
   cookiesIsolated: boolean;
   expiresAt: string;
   createdAt: string;
@@ -55,11 +63,12 @@ export interface CloudBrowserSession {
   lastError: string | null;
 }
 
-interface LivePlaywrightHandle {
+export interface LivePlaywrightHandle {
   close: () => Promise<void>;
   goto: (url: string) => Promise<{ statusCode: number | null; title: string; html: string; screenshotBase64: string | null }>;
-  fillAndClick?: (fields: Record<string, string>, submitSelector?: string) => Promise<{ url: string; title: string; html: string; screenshotBase64: string | null }>;
 }
+
+export type CdpConnector = (wsEndpoint: string) => Promise<LivePlaywrightHandle>;
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
 
@@ -73,6 +82,10 @@ function futureIso(ms: number): string {
 
 function sessionStorageKey(sessionId: string): string {
   return `browser_${sessionId}`;
+}
+
+function contextStorageKey(ownerId: string, ttdAccountId: string): string {
+  return `ctx_${ownerId}_${ttdAccountId}`;
 }
 
 export function inspectHtmlForState(url: string, html: string, statusCode: number | null): BrowserDomSnapshot {
@@ -113,10 +126,42 @@ export function inspectHtmlForState(url: string, html: string, statusCode: numbe
 
 export class CloudBrowserAgent {
   private readonly liveHandles = new Map<string, LivePlaywrightHandle>();
-  private readonly wsEndpoint: string | undefined;
+  private readonly wsEndpoints = new Map<string, string>(); // Ephemeral in-memory only; never persisted to Firestore
+  private readonly provider: RemoteBrowserProvider | null;
+  private readonly cdpConnector?: CdpConnector;
 
-  constructor(private readonly repo: DataRepository, options?: { wsEndpoint?: string }) {
-    this.wsEndpoint = options?.wsEndpoint ?? process.env.BROWSER_WS_ENDPOINT;
+  constructor(
+    private readonly repo: DataRepository,
+    options?: {
+      provider?: RemoteBrowserProvider | null;
+      cdpConnector?: CdpConnector;
+    }
+  ) {
+    this.provider = options?.provider !== undefined ? options.provider : createRemoteBrowserProviderFromEnv();
+    this.cdpConnector = options?.cdpConnector;
+  }
+
+  private async getOrCreateAccountContext(
+    ownerId: string,
+    ttdAccountId: string,
+    accountRole: AccountRole
+  ): Promise<string | null> {
+    if (!this.provider) return null;
+    const key = contextStorageKey(ownerId, ttdAccountId);
+    const existing = await this.repo.getBookingSession<{ contextId: string; ttdAccountId: string }>(key);
+    if (existing?.contextId && existing.ttdAccountId === ttdAccountId) {
+      return existing.contextId;
+    }
+    const created = await this.provider.createContext(`${accountRole}_${ttdAccountId}`);
+    await this.repo.saveBookingSession(
+      key,
+      ownerId,
+      ttdAccountId,
+      'CONTEXT_ACTIVE',
+      { contextId: created.contextId, ttdAccountId, accountRole },
+      nowIso()
+    );
+    return created.contextId;
   }
 
   async createSession(input: {
@@ -129,13 +174,39 @@ export class CloudBrowserAgent {
     const id = crypto.randomUUID();
     const ts = nowIso();
     let mode: CloudBrowserSession['mode'] = 'http-dom-inspector';
-    let remoteStreamUrl: string | null = null;
+    let providerName: string | null = null;
+    let providerSessionId: string | null = null;
+    let contextId: string | null = null;
+    let liveViewAvailable = false;
+    let status: BrowserSessionStatus = 'CREATED';
+    let pauseReason: HumanPauseReason | null = null;
+    let pauseMessage: string | null = null;
+    let lastError: string | null = null;
+    let expiresAt = futureIso(SESSION_TTL_MS);
 
-    if (this.wsEndpoint) {
-      mode = 'playwright-cdp';
-      remoteStreamUrl = process.env.BROWSER_VIEWER_BASE_URL
-        ? `${process.env.BROWSER_VIEWER_BASE_URL.replace(/\/$/, '')}/session/${id}`
-        : null;
+    if (this.provider) {
+      try {
+        contextId = await this.getOrCreateAccountContext(input.ownerId, input.ttdAccountId, input.accountRole);
+        const remote = await this.provider.createSession({ contextId: contextId ?? undefined, keepAlive: true });
+        mode = 'playwright-remote-cdp';
+        providerName = remote.providerName;
+        providerSessionId = remote.providerSessionId;
+        expiresAt = remote.expiresAt;
+        liveViewAvailable = true;
+        this.wsEndpoints.set(id, remote.wsEndpoint);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.warn('Remote browser provider unavailable; falling back to manual handoff', {
+          sessionId: id,
+          accountRole: input.accountRole,
+          error: redactSensitiveUrl(msg),
+        });
+        mode = 'manual-handoff';
+        status = 'MANUAL_HANDOFF';
+        pauseReason = 'USER_ACTION_REQUIRED';
+        pauseMessage = 'Remote browser provider unavailable. Open the official TTD portal directly on your device.';
+        lastError = msg;
+      }
     }
 
     const session: CloudBrowserSession = {
@@ -145,19 +216,22 @@ export class CloudBrowserAgent {
       ttdAccountId: input.ttdAccountId,
       accountRole: input.accountRole,
       mode,
-      status: 'CREATED',
-      pauseReason: null,
-      pauseMessage: null,
+      providerName,
+      providerSessionId,
+      contextId,
+      liveViewAvailable,
+      status,
+      pauseReason,
+      pauseMessage,
       currentUrl: input.targetUrl,
       targetUrl: input.targetUrl,
       lastScreenshotBase64: null,
       lastDomSnapshot: null,
-      remoteStreamUrl,
       cookiesIsolated: true,
-      expiresAt: futureIso(SESSION_TTL_MS),
+      expiresAt,
       createdAt: ts,
       updatedAt: ts,
-      lastError: null,
+      lastError,
     };
 
     await this.persist(session);
@@ -166,6 +240,8 @@ export class CloudBrowserAgent {
       workflowId: session.workflowId,
       accountRole: session.accountRole,
       mode: session.mode,
+      providerName: session.providerName,
+      hasContext: Boolean(session.contextId),
     });
     return session;
   }
@@ -182,6 +258,7 @@ export class CloudBrowserAgent {
       const expired: CloudBrowserSession = {
         ...session,
         status: 'EXPIRED',
+        liveViewAvailable: false,
         updatedAt: nowIso(),
       };
       await this.closeLiveHandle(sessionId);
@@ -191,14 +268,113 @@ export class CloudBrowserAgent {
     return session;
   }
 
+  async getAuthorizedLiveView(
+    sessionId: string,
+    ownerId: string
+  ): Promise<{ sessionId: string; accountRole: AccountRole; liveViewUrl: string; expiresAt: string }> {
+    const session = await this.getSession(sessionId);
+    if (!session || session.ownerId !== ownerId) {
+      throw new Error('Unauthorized or missing browser session');
+    }
+    if (session.status === 'EXPIRED' || session.status === 'CLOSED') {
+      throw new Error(`Browser session is ${session.status}`);
+    }
+    if (!this.provider || !session.providerSessionId) {
+      throw new Error('Remote live view is not available for this session');
+    }
+    const result = await this.provider.getLiveViewUrl(session.providerSessionId);
+    return {
+      sessionId: session.id,
+      accountRole: session.accountRole,
+      liveViewUrl: result.liveViewUrl,
+      expiresAt: result.expiresAt,
+    };
+  }
+
+  async reconnectSession(sessionId: string, ownerId: string): Promise<CloudBrowserSession> {
+    const session = await this.getSession(sessionId);
+    if (!session || session.ownerId !== ownerId) {
+      throw new Error('Unauthorized or missing browser session');
+    }
+    if (session.status === 'EXPIRED' || session.status === 'CLOSED') {
+      return session;
+    }
+    if (!this.provider || !session.providerSessionId) {
+      return session;
+    }
+
+    try {
+      const remoteStatus = await this.provider.getSessionStatus(session.providerSessionId);
+      if (remoteStatus.status === 'COMPLETED' || remoteStatus.status === 'TIMED_OUT' || remoteStatus.status === 'ERROR') {
+        const expired: CloudBrowserSession = {
+          ...session,
+          status: 'EXPIRED',
+          liveViewAvailable: false,
+          lastError: `Remote session ended (${remoteStatus.status})`,
+          updatedAt: nowIso(),
+        };
+        await this.persist(expired);
+        return expired;
+      }
+
+      if (remoteStatus.wsEndpoint) {
+        this.wsEndpoints.set(session.id, remoteStatus.wsEndpoint);
+      }
+      await this.ensurePlaywrightHandle(session);
+      const updated: CloudBrowserSession = {
+        ...session,
+        status: session.pauseReason ? 'PAUSED_FOR_HUMAN' : 'ACTIVE',
+        expiresAt: remoteStatus.expiresAt || session.expiresAt,
+        liveViewAvailable: true,
+        lastError: null,
+        updatedAt: nowIso(),
+      };
+      await this.persist(updated);
+      return updated;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const failed: CloudBrowserSession = {
+        ...session,
+        mode: 'manual-handoff',
+        status: 'MANUAL_HANDOFF',
+        liveViewAvailable: false,
+        pauseReason: 'USER_ACTION_REQUIRED',
+        pauseMessage: `Could not reconnect remote browser (${redactSensitiveUrl(msg)}). Continue in official TTD portal.`,
+        lastError: redactSensitiveUrl(msg),
+        updatedAt: nowIso(),
+      };
+      await this.persist(failed);
+      return failed;
+    }
+  }
+
   async navigateAndInspect(sessionId: string, url?: string): Promise<CloudBrowserSession> {
     const session = await this.requireSession(sessionId);
+    if (session.status === 'MANUAL_HANDOFF') {
+      return session;
+    }
     const target = url ?? session.targetUrl;
 
     try {
       const handle = await this.ensurePlaywrightHandle(session);
       if (handle) {
         const result = await handle.goto(target);
+        if (result.statusCode === 403 || result.statusCode === 429) {
+          const handoff: CloudBrowserSession = {
+            ...session,
+            mode: 'manual-handoff',
+            currentUrl: target,
+            status: 'MANUAL_HANDOFF',
+            pauseReason: 'USER_ACTION_REQUIRED',
+            pauseMessage: `Portal returned HTTP ${result.statusCode}. Switching to user-controlled manual handoff.`,
+            lastDomSnapshot: inspectHtmlForState(target, result.html, result.statusCode),
+            lastScreenshotBase64: result.screenshotBase64,
+            updatedAt: nowIso(),
+            lastError: `HTTP ${result.statusCode}`,
+          };
+          await this.persist(handoff);
+          return handoff;
+        }
         const snapshot = inspectHtmlForState(target, result.html, result.statusCode);
         const nextStatus: BrowserSessionStatus = snapshot.detectedPrompt ? 'PAUSED_FOR_HUMAN' : 'ACTIVE';
         const updated: CloudBrowserSession = {
@@ -218,7 +394,7 @@ export class CloudBrowserAgent {
         return updated;
       }
 
-      // Cloud Run / HTTP DOM inspection fallback (no stealth, respects HTTP status codes & blocks)
+      // HTTP DOM inspection fallback when no remote CDP provider is configured
       const response = await fetch(target, {
         headers: {
           'User-Agent': 'TTD-Seva-Companion/1.0 (Personal-Assistant; +https://ttd-seva-companion.cloud.run)',
@@ -261,7 +437,7 @@ export class CloudBrowserAgent {
       await this.persist(updated);
       return updated;
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Navigation failed';
+      const message = redactSensitiveUrl(error instanceof Error ? error.message : 'Navigation failed');
       const failed: CloudBrowserSession = {
         ...session,
         mode: 'manual-handoff',
@@ -332,9 +508,14 @@ export class CloudBrowserAgent {
     const session = await this.getSession(sessionId);
     if (!session) return null;
     await this.closeLiveHandle(sessionId);
+    if (this.provider && session.providerSessionId) {
+      await this.provider.closeSession(session.providerSessionId);
+    }
+    this.wsEndpoints.delete(sessionId);
     const updated: CloudBrowserSession = {
       ...session,
       status: completed ? 'COMPLETED' : 'CLOSED',
+      liveViewAvailable: false,
       pauseReason: null,
       updatedAt: nowIso(),
     };
@@ -346,22 +527,36 @@ export class CloudBrowserAgent {
     const existing = this.liveHandles.get(session.id);
     if (existing) return existing;
 
-    if (!this.wsEndpoint && process.env.ENABLE_LOCAL_PLAYWRIGHT !== 'true') {
+    let wsEndpoint = this.wsEndpoints.get(session.id);
+    if (!wsEndpoint && this.provider && session.providerSessionId) {
+      const status = await this.provider.getSessionStatus(session.providerSessionId);
+      if (status.wsEndpoint) {
+        wsEndpoint = status.wsEndpoint;
+        this.wsEndpoints.set(session.id, wsEndpoint);
+      }
+    }
+
+    if (!wsEndpoint && process.env.ENABLE_LOCAL_PLAYWRIGHT !== 'true') {
       return null;
     }
 
     try {
+      if (wsEndpoint && this.cdpConnector) {
+        const handle = await this.cdpConnector(wsEndpoint);
+        this.liveHandles.set(session.id, handle);
+        return handle;
+      }
+
       const pw = await import('playwright');
-      const browser = this.wsEndpoint
-        ? await pw.chromium.connectOverCDP(this.wsEndpoint)
+      const browser = wsEndpoint
+        ? await pw.chromium.connectOverCDP(wsEndpoint)
         : await pw.chromium.launch({ headless: true });
 
-      // Strictly isolated browser context per TTD account session (never shared cookies/storage)
-      const context = await browser.newContext({
+      const context = browser.contexts()[0] ?? (await browser.newContext({
         viewport: { width: 1280, height: 800 },
         userAgent: 'TTD-Seva-Companion/1.0',
-      });
-      const page = await context.newPage();
+      }));
+      const page = context.pages()[0] ?? (await context.newPage());
 
       const handle: LivePlaywrightHandle = {
         goto: async (targetUrl: string) => {
@@ -377,7 +572,6 @@ export class CloudBrowserAgent {
           };
         },
         close: async () => {
-          await context.close().catch(() => undefined);
           await browser.close().catch(() => undefined);
         },
       };
@@ -385,9 +579,9 @@ export class CloudBrowserAgent {
       this.liveHandles.set(session.id, handle);
       return handle;
     } catch (error) {
-      logger.warn('Playwright unavailable, falling back to HTTP/DOM inspector', {
+      logger.warn('Playwright CDP connection failed; using fallback', {
         sessionId: session.id,
-        error: error instanceof Error ? error.message : String(error),
+        error: redactSensitiveUrl(error instanceof Error ? error.message : String(error)),
       });
       return null;
     }

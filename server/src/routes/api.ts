@@ -800,5 +800,35 @@ export function createApiRouter(modules: AppModules): Router {
     res.json(await modules.browserAgent.resumeAfterHuman(existing.id, parsed.data));
   });
 
+  router.get('/browser-sessions/:id/live-view', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.browserAgent) {
+      res.status(404).json({ error: 'Browser agent unavailable' });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    try {
+      const liveView = await modules.browserAgent.getAuthorizedLiveView(String(req.params.id), ownerId);
+      res.json(liveView);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Live view unavailable';
+      res.status(msg.includes('Unauthorized') ? 403 : 400).json({ error: msg });
+    }
+  });
+
+  router.post('/browser-sessions/:id/reconnect', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.browserAgent) {
+      res.status(404).json({ error: 'Browser agent unavailable' });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    try {
+      const session = await modules.browserAgent.reconnectSession(String(req.params.id), ownerId);
+      res.json(session);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Reconnect failed';
+      res.status(msg.includes('Unauthorized') ? 403 : 400).json({ error: msg });
+    }
+  });
+
   return router;
 }
