@@ -154,7 +154,7 @@ export class ReleaseDateExtractor {
     }
 
     const monthKeys = Object.keys(MONTH_MAP).join('|');
-    const mdyRegex = new RegExp(`(${monthKeys})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(20\\d{2}))?`, 'i');
+    const mdyRegex = new RegExp(`\\b(${monthKeys})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,?\\s*(20\\d{2}))?`, 'i');
     const mdy = text.match(mdyRegex);
     if (mdy) {
       const mm = MONTH_MAP[mdy[1].toLowerCase()];
@@ -163,7 +163,7 @@ export class ReleaseDateExtractor {
       if (mm) return `${yyyy}-${mm}-${dd}`;
     }
 
-    const dmyTextRegex = new RegExp(`(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${monthKeys})(?:,?\\s*(20\\d{2}))?`, 'i');
+    const dmyTextRegex = new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${monthKeys})\\b(?:,?\\s*(20\\d{2}))?`, 'i');
     const dmyText = text.match(dmyTextRegex);
     if (dmyText) {
       const mm = MONTH_MAP[dmyText[2].toLowerCase()];

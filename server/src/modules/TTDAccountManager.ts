@@ -76,6 +76,24 @@ export class TTDAccountManager {
     return rows.map((r) => this.hydrate(r));
   }
 
+  async listAllAccounts(): Promise<TTDAccount[]> {
+    const fs = this.getFirestore();
+    if (fs) {
+      try {
+        const snap = await fs.collection('ttdAccounts').limit(20).get();
+        if (!snap.empty) {
+          return snap.docs.map((d) => d.data() as TTDAccount);
+        }
+      } catch (err) {
+        logger.warn('Firestore listAllAccounts fallback to SQLite', { error: String(err) });
+      }
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM ttd_accounts ORDER BY account_role ASC, created_at ASC`)
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.hydrate(r));
+  }
+
   async getAccountById(id: string, ownerId: string = 'local-dev-owner'): Promise<TTDAccount | null> {
     const fs = this.getFirestore();
     if (fs) {

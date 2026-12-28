@@ -11,7 +11,7 @@ import { DataRepository } from './db/repository.js';
 import { attachCorrelationId } from './middleware/rateLimit.js';
 import { AccountSafetyLockManager } from './modules/AccountSafetyLockManager.js';
 import { AgentService } from './modules/AgentService.js';
-import { AgentTaskEngine } from './modules/AgentTaskEngine.js';
+import { AgentTaskEngine, syncTasksWithAnnouncements } from './modules/AgentTaskEngine.js';
 import { AnnouncementMonitor } from './modules/AnnouncementMonitor.js';
 import { BookingAssistant } from './modules/BookingAssistant.js';
 import { BookingHistoryManager } from './modules/BookingHistoryManager.js';
@@ -155,7 +155,7 @@ export function createApp(customDbPath?: string) {
     });
   }
 
-  return { app, monitor, notifications, preferences, lockManager, repo };
+  return { app, monitor, notifications, preferences, lockManager, repo, ttdAccounts, applicants, taskEngine };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

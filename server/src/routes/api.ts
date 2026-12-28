@@ -6,7 +6,7 @@ import { DataRepository } from '../db/repository.js';
 import { AuthenticatedRequest, requireFirebaseAuth, requireSchedulerAuth } from '../middleware/auth.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import { AgentService } from '../modules/AgentService.js';
-import { AgentTaskEngine } from '../modules/AgentTaskEngine.js';
+import { AgentTaskEngine, syncTasksWithAnnouncements } from '../modules/AgentTaskEngine.js';
 import { AnnouncementMonitor } from '../modules/AnnouncementMonitor.js';
 import { BookingAssistant } from '../modules/BookingAssistant.js';
 import { BookingHistoryManager } from '../modules/BookingHistoryManager.js';
@@ -85,6 +85,16 @@ export function createApiRouter(modules: AppModules): Router {
       for (const r of [...result.newAnnouncements, ...result.changedAnnouncements]) {
         modules.notifications.scheduleRemindersForRelease(r, defaultProfile);
       }
+      const allTracked = await modules.monitor.listAnnouncementsAsync();
+      const uniqueAnnouncements = Array.from(
+        new Map([...result.newAnnouncements, ...result.changedAnnouncements, ...allTracked].map((a) => [a.id, a])).values()
+      );
+      const taskSync = await syncTasksWithAnnouncements({
+        taskEngine: modules.taskEngine,
+        accounts: modules.ttdAccounts,
+        applicants: modules.applicants,
+        announcements: uniqueAnnouncements,
+      });
       const dispatched = await modules.notifications.processDueNotifications(defaultProfile);
       if (modules.repo) {
         const cur = await modules.repo.getSystemHealth();
@@ -100,7 +110,7 @@ export function createApiRouter(modules: AppModules): Router {
           executedAt: new Date().toISOString(),
         });
       }
-      res.json({ ...result, dispatchedCount: dispatched.length, worker: modules.monitor.getHealth() });
+      res.json({ ...result, taskSync, dispatchedCount: dispatched.length, worker: modules.monitor.getHealth() });
     } catch (err) {
       if (modules.repo) {
         const cur = await modules.repo.getSystemHealth();
@@ -195,7 +205,17 @@ export function createApiRouter(modules: AppModules): Router {
       for (const r of [...result.newAnnouncements, ...result.changedAnnouncements]) {
         modules.notifications.scheduleRemindersForRelease(r, defaultProfile);
       }
-      res.json({ ...result, worker: modules.monitor.getHealth() });
+      const allTracked = await modules.monitor.listAnnouncementsAsync();
+      const uniqueAnnouncements = Array.from(
+        new Map([...result.newAnnouncements, ...result.changedAnnouncements, ...allTracked].map((a) => [a.id, a])).values()
+      );
+      const taskSync = await syncTasksWithAnnouncements({
+        taskEngine: modules.taskEngine,
+        accounts: modules.ttdAccounts,
+        applicants: modules.applicants,
+        announcements: uniqueAnnouncements,
+      });
+      res.json({ ...result, taskSync, worker: modules.monitor.getHealth() });
     } catch (err) {
       logger.error('Manual release check failed', { error: String(err) });
       res.status(500).json({ error: 'Release check failed' });
@@ -219,6 +239,12 @@ export function createApiRouter(modules: AppModules): Router {
     if (result.announcement && (result.status === 'new' || result.status === 'changed')) {
       const defaultProfile = modules.preferences.getDefaultProfile();
       modules.notifications.scheduleRemindersForRelease(result.announcement, defaultProfile);
+      await syncTasksWithAnnouncements({
+        taskEngine: modules.taskEngine,
+        accounts: modules.ttdAccounts,
+        applicants: modules.applicants,
+        announcements: [result.announcement],
+      });
     }
     res.json(result);
   });
