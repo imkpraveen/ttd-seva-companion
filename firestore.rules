@@ -120,5 +120,30 @@ service cloud.firestore {
         && areImmutableFieldsUnchanged(['ownerId']);
       allow delete: if isOwner(userId);
     }
+
+    match /ttdAccounts/{accountId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid
+        && hasRequiredFields(['ownerId', 'friendlyName', 'gmailAddress', 'maskedMobile', 'consentGiven'])
+        && request.resource.data.consentGiven == true;
+      allow update: if isAuthenticated() && resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId']);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /accountPreferences/{accountId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create, update: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.keys().size() <= 30;
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /accountEmailEvents/{eventId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid
+        && hasRequiredFields(['ownerId', 'ttdAccountId', 'gmailAddress', 'subject', 'detectedType']);
+      allow update, delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
   }
 }

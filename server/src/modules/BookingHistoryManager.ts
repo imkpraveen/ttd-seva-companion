@@ -6,12 +6,16 @@ import { nowIstIso } from '../utils/timezone.js';
 export class BookingHistoryManager {
   constructor(private readonly db: DatabaseSync) {}
 
-  listBookings(statusFilter?: string): BookingRecord[] {
-    let sql = `SELECT * FROM booking_records`;
+  listBookings(statusFilter?: string, ttdAccountId?: string): BookingRecord[] {
+    let sql = `SELECT * FROM booking_records WHERE 1=1`;
     const args: string[] = [];
     if (statusFilter && statusFilter !== 'all') {
-      sql += ` WHERE status = ?`;
+      sql += ` AND status = ?`;
       args.push(statusFilter);
+    }
+    if (ttdAccountId && ttdAccountId !== 'all') {
+      sql += ` AND ttd_account_id = ?`;
+      args.push(ttdAccountId);
     }
     sql += ` ORDER BY updated_at DESC`;
     const rows = this.db.prepare(sql).all(...args) as Record<string, unknown>[];
@@ -26,6 +30,8 @@ export class BookingHistoryManager {
   }
 
   createBooking(input: {
+    ttdAccountId?: string | null;
+    ttdAccountName?: string | null;
     releaseId?: string | null;
     profileId?: string | null;
     serviceId: string;
@@ -45,13 +51,15 @@ export class BookingHistoryManager {
     this.db
       .prepare(
         `INSERT INTO booking_records (
-          id, release_id, profile_id, service_id, service_name, booking_reference,
+          id, ttd_account_id, ttd_account_name, release_id, profile_id, service_id, service_name, booking_reference,
           darshan_or_seva_date, reporting_time, reporting_location, pilgrim_count,
           status, payment_status, official_url, confirmation_notes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
+        input.ttdAccountId || null,
+        input.ttdAccountName || null,
         input.releaseId || null,
         input.profileId || null,
         input.serviceId,
@@ -115,6 +123,8 @@ export class BookingHistoryManager {
   private mapRow(r: Record<string, unknown>): BookingRecord {
     return {
       id: String(r.id),
+      ttdAccountId: r.ttd_account_id ? String(r.ttd_account_id) : null,
+      ttdAccountName: r.ttd_account_name ? String(r.ttd_account_name) : null,
       releaseId: r.release_id ? String(r.release_id) : null,
       profileId: r.profile_id ? String(r.profile_id) : null,
       serviceId: String(r.service_id),

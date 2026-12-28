@@ -99,6 +99,8 @@ export interface NotificationItem {
 
 export interface BookingRecord {
   id: string;
+  ttdAccountId?: string | null;
+  ttdAccountName?: string | null;
   releaseId?: string | null;
   profileId?: string | null;
   serviceId: string;

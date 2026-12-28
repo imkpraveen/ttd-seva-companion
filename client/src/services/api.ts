@@ -107,12 +107,33 @@ export const api = {
       body: JSON.stringify({ action }),
     }),
 
-  getBookings: () => request<BookingRecord[]>('/api/bookings'),
+  getBookings: (ttdAccountId?: string) => {
+    const qs = ttdAccountId ? `?ttdAccountId=${encodeURIComponent(ttdAccountId)}` : '';
+    return request<BookingRecord[]>(`/api/bookings${qs}`);
+  },
   updateBooking: (id: string, patch: Partial<BookingRecord>) =>
     request<BookingRecord>(`/api/bookings/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+
+  getTTDAccounts: () => request<Array<{
+    id: string;
+    friendlyName: string;
+    accountRole: 'primary' | 'secondary' | 'other';
+    gmailAddress: string;
+    maskedMobile: string;
+    ttdAccountLabel: string;
+    gmailOAuthConnected: boolean;
+    consentGiven: boolean;
+    preferredSevas: string[];
+    preferredDarshanTypes: string[];
+    pilgrimCount: number;
+  }>>('/api/ttd-accounts'),
+  saveTTDAccount: (payload: Record<string, unknown>) =>
+    request('/api/ttd-accounts', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteTTDAccount: (id: string) =>
+    request(`/api/ttd-accounts/${id}`, { method: 'DELETE' }),
 
   askAgent: (query: string) =>
     request<{

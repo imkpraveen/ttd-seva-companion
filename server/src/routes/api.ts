@@ -13,6 +13,7 @@ import { MemoryManager } from '../modules/MemoryManager.js';
 import { NotificationManager } from '../modules/NotificationManager.js';
 import { ServiceCatalogueManager } from '../modules/serviceCatalogue.js';
 import { SourceVerificationManager } from '../modules/SourceVerificationManager.js';
+import { TTDAccountManager } from '../modules/TTDAccountManager.js';
 import { TTD_KNOWLEDGE_BASE } from '../modules/TTDKnowledgeBase.js';
 import { UserPreferenceManager } from '../modules/UserPreferenceManager.js';
 import { logger } from '../utils/logger.js';
@@ -26,6 +27,7 @@ export interface AppModules {
   assistant: BookingAssistant;
   sources: SourceVerificationManager;
   agent: AgentService;
+  ttdAccounts?: TTDAccountManager;
   memory?: MemoryManager;
   repo?: DataRepository;
   lockManager?: DistributedLockManager;
@@ -349,6 +351,94 @@ export function createApiRouter(modules: AppModules): Router {
     res.json(updated);
   });
 
+  // My TTD Accounts (Multi-Account Personal Management)
+  router.get('/ttd-accounts', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.ttdAccounts) {
+      res.json([]);
+      return;
+    }
+    res.json(await modules.ttdAccounts.listAccounts(req.user?.uid || 'local-dev-owner'));
+  });
+
+  router.post('/ttd-accounts', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.ttdAccounts) {
+      res.status(501).json({ error: 'TTDAccountManager unavailable' });
+      return;
+    }
+    const schema = z.object({
+      id: z.string().optional(),
+      friendlyName: z.string().min(1).max(80),
+      accountRole: z.enum(['primary', 'secondary', 'other']).optional(),
+      gmailAddress: z.string().email(),
+      mobileNumber: z.string().min(4).max(20),
+      ttdAccountLabel: z.string().max(80).optional(),
+      gmailOAuthConnected: z.boolean().optional(),
+      consentGiven: z.boolean(),
+      preferredSevas: z.array(z.string()).optional(),
+      preferredDarshanTypes: z.array(z.string()).optional(),
+      pilgrimCount: z.number().int().min(1).max(10).optional(),
+      notificationChannels: z.array(z.enum(['desktop', 'email', 'telegram'])).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const saved = await modules.ttdAccounts.upsertAccount({
+        ...parsed.data,
+        ownerId: req.user?.uid || 'local-dev-owner',
+      });
+      res.json(saved);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Account validation failed' });
+    }
+  });
+
+  router.delete('/ttd-accounts/:id', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.ttdAccounts) {
+      res.json({ deleted: false });
+      return;
+    }
+    const deleted = await modules.ttdAccounts.deleteAccount(String(req.params.id), req.user?.uid || 'local-dev-owner');
+    res.json({ deleted });
+  });
+
+  router.get('/ttd-accounts/:id/email-events', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+    if (!modules.ttdAccounts) {
+      res.json([]);
+      return;
+    }
+    res.json(modules.ttdAccounts.listEmailEvents(String(req.params.id), req.user?.uid || 'local-dev-owner'));
+  });
+
+  router.post('/ttd-accounts/:id/email-event', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.ttdAccounts) {
+      res.status(501).json({ error: 'TTDAccountManager unavailable' });
+      return;
+    }
+    const schema = z.object({
+      subject: z.string().min(1).max(300),
+      bodySnippet: z.string().max(2000).default(''),
+      receivedAt: z.string().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const ev = await modules.ttdAccounts.recordGmailBookingEvent({
+        ownerId: req.user?.uid || 'local-dev-owner',
+        ttdAccountId: String(req.params.id),
+        ...parsed.data,
+      });
+      res.json(ev);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Account not found' });
+    }
+  });
+
   // Guided Booking Assistant (persisted sessions!)
   router.get('/assistant/sessions', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
     res.json(await modules.assistant.listSessions(req.user?.uid || 'local-dev-owner'));
@@ -356,6 +446,7 @@ export function createApiRouter(modules: AppModules): Router {
 
   router.post('/assistant/start', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
+      ttdAccountId: z.string().optional(),
       releaseId: z.string().optional(),
       serviceId: z.string().min(1).max(80),
       serviceName: z.string().min(1).max(120),
@@ -370,13 +461,20 @@ export function createApiRouter(modules: AppModules): Router {
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
+    const ownerId = req.user?.uid || 'local-dev-owner';
     const profile = parsed.data.profileId
       ? modules.preferences.getProfileById(parsed.data.profileId)
       : modules.preferences.getDefaultProfile();
+    const account =
+      parsed.data.ttdAccountId && modules.ttdAccounts
+        ? await modules.ttdAccounts.getAccountById(parsed.data.ttdAccountId, ownerId)
+        : null;
 
     const result = await modules.assistant.startGuidedSession({
       ...parsed.data,
-      ownerId: req.user?.uid || 'local-dev-owner',
+      ownerId,
+      ttdAccountId: account?.id || parsed.data.ttdAccountId || null,
+      ttdAccountName: account?.friendlyName || null,
       officialUrl: parsed.data.officialUrl || 'https://ttdevasthanams.ap.gov.in/',
       profile,
     });
@@ -411,11 +509,14 @@ export function createApiRouter(modules: AppModules): Router {
   // Booking History & Confirmation Tracking
   router.get('/bookings', requireFirebaseAuth, (req, res) => {
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-    res.json(modules.history.listBookings(status));
+    const ttdAccountId = typeof req.query.ttdAccountId === 'string' ? req.query.ttdAccountId : undefined;
+    res.json(modules.history.listBookings(status, ttdAccountId));
   });
 
   router.post('/bookings', requireFirebaseAuth, (req, res) => {
     const schema = z.object({
+      ttdAccountId: z.string().optional(),
+      ttdAccountName: z.string().optional(),
       releaseId: z.string().optional(),
       profileId: z.string().optional(),
       serviceId: z.string().min(1),

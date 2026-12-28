@@ -19,6 +19,8 @@ export type GuidedStepState =
 export interface GuidedBookingSession {
   sessionId: string;
   ownerId: string;
+  ttdAccountId?: string | null;
+  ttdAccountName?: string | null;
   bookingRecordId: string;
   serviceId: string;
   serviceName: string;
@@ -56,6 +58,8 @@ export class BookingAssistant {
 
   async startGuidedSession(input: {
     ownerId?: string;
+    ttdAccountId?: string | null;
+    ttdAccountName?: string | null;
     releaseId?: string;
     serviceId: string;
     serviceName: string;
@@ -72,6 +76,8 @@ export class BookingAssistant {
     const reportingLocation = input.profile?.preferredReportingLocation || 'Tirumala / ATC';
 
     const booking = this.history.createBooking({
+      ttdAccountId: input.ttdAccountId || null,
+      ttdAccountName: input.ttdAccountName || null,
       releaseId: input.releaseId || null,
       profileId: input.profile?.id || null,
       serviceId: input.serviceId,
@@ -89,6 +95,8 @@ export class BookingAssistant {
     const session: GuidedBookingSession = {
       sessionId: crypto.randomUUID(),
       ownerId,
+      ttdAccountId: input.ttdAccountId || null,
+      ttdAccountName: input.ttdAccountName || null,
       bookingRecordId: booking.id,
       serviceId: input.serviceId,
       serviceName: input.serviceName,

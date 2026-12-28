@@ -7,6 +7,7 @@ import { BookingHistoryManager } from './BookingHistoryManager.js';
 import { MemoryManager } from './MemoryManager.js';
 import { NotificationManager } from './NotificationManager.js';
 import { ServiceCatalogueManager } from './serviceCatalogue.js';
+import { TTDAccountManager } from './TTDAccountManager.js';
 import { TTD_KNOWLEDGE_BASE } from './TTDKnowledgeBase.js';
 import { ttdServiceClassifier } from './TTDServiceClassifier.js';
 import { UserPreferenceManager } from './UserPreferenceManager.js';
@@ -30,6 +31,7 @@ export interface AgentResponse {
     serviceId?: string;
     releaseId?: string;
     preferredDate?: string;
+    ttdAccountId?: string;
   };
   matchedReleases?: unknown[];
 }
@@ -56,7 +58,8 @@ export class AgentService {
     private readonly history: BookingHistoryManager,
     private readonly services?: ServiceCatalogueManager,
     private readonly memory?: MemoryManager,
-    private readonly repo?: DataRepository
+    private readonly repo?: DataRepository,
+    private readonly accounts?: TTDAccountManager
   ) {}
 
   detectLanguage(text: string): 'en' | 'te' | 'ta' {
@@ -122,6 +125,125 @@ export class AgentService {
     const defaultProfile = this.preferences.getDefaultProfile();
     const allReleases = this.monitor.listAnnouncements();
     const userMemory = this.memory ? await this.memory.getSummaryForAgent(ownerId) : {};
+    const ttdAccounts = this.accounts ? await this.accounts.listAccounts(ownerId) : [];
+
+    // 0. Multi-account context queries ("primary account", "secondary account", "both accounts", "which account has a pending booking")
+    if (ttdAccounts.length > 0 && /account|primary|secondary|both\s+accounts/i.test(lower)) {
+      const mentionsPrimary = /primary/i.test(lower);
+      const mentionsSecondary = /secondary/i.test(lower);
+      const mentionsBoth = /both/i.test(lower);
+
+      const primaryAcc = ttdAccounts.find((a) => a.accountRole === 'primary') || ttdAccounts[0];
+      const secondaryAcc = ttdAccounts.find((a) => a.accountRole === 'secondary') || ttdAccounts[1];
+
+      if (/which\s+account.*pending|pending\s+booking/i.test(lower)) {
+        const allBookings = this.history.listBookings();
+        const pending = allBookings.filter((b) => b.status === 'in_progress' || b.status === 'awaiting_payment' || b.status === 'draft');
+        if (pending.length === 0) {
+          return {
+            intent: 'check_pending_account',
+            language,
+            toolsUsed: ['getBookingHistory'],
+            citations: [{ title: 'TTD Online Booking Portal', url: 'https://ttdevasthanams.ap.gov.in/' }],
+            reply: 'Neither TTD account currently has a pending booking.',
+          };
+        }
+        const lines = pending.map((b) => `• **${b.ttdAccountName || 'Unassigned Account'}**: ${b.serviceName} (${b.status})`);
+        return {
+          intent: 'check_pending_account',
+          language,
+          toolsUsed: ['getBookingHistory'],
+          citations: [{ title: 'TTD Online Booking Portal', url: 'https://ttdevasthanams.ap.gov.in/' }],
+          reply: `Accounts with pending bookings:\n\n${lines.join('\n')}`,
+          suggestedAction: { type: 'view_history' },
+        };
+      }
+
+      if (/booking\s+history|show.*history/i.test(lower)) {
+        const targetAcc = mentionsSecondary ? secondaryAcc : mentionsPrimary ? primaryAcc : null;
+        if (!targetAcc && !mentionsBoth) {
+          return {
+            intent: 'clarify_account',
+            language,
+            toolsUsed: ['getBookingHistory'],
+            citations: [],
+            needsClarification: true,
+            clarificationOptions: ttdAccounts.map((a) => a.friendlyName),
+            reply: 'Which TTD account booking history would you like to view?',
+          };
+        }
+        const records = targetAcc ? this.history.listBookings(undefined, targetAcc.id) : this.history.listBookings();
+        const lines = records.map((r) => `• **${r.serviceName}** (${r.darshanOrSevaDate}) — ${r.status}`);
+        return {
+          intent: 'account_booking_history',
+          language,
+          toolsUsed: ['getBookingHistory'],
+          citations: [{ title: 'TTD Online Booking Portal', url: 'https://ttdevasthanams.ap.gov.in/' }],
+          reply:
+            records.length > 0
+              ? `Booking history for **${targetAcc ? targetAcc.friendlyName : 'All Accounts'}**:\n\n${lines.join('\n')}`
+              : `No booking records found for **${targetAcc ? targetAcc.friendlyName : 'your accounts'}**.`,
+          suggestedAction: { type: 'view_history' },
+        };
+      }
+
+      if (/check\s+release.*both/i.test(lower)) {
+        const summary = ttdAccounts.map((acc) => {
+          const prefs = acc.preferredSevas.length > 0 ? acc.preferredSevas.join(', ') : 'All services';
+          return `• **${acc.friendlyName}** (${acc.gmailAddress}): Monitoring ${prefs}`;
+        });
+        return {
+          intent: 'check_both_accounts_releases',
+          language,
+          toolsUsed: ['getReleaseCalendar'],
+          citations: [{ title: 'TTD Official News Portal', url: 'https://news.tirumala.org/' }],
+          matchedReleases: allReleases.slice(0, 5),
+          reply: `Release check for both TTD accounts:\n\n${summary.join('\n')}\n\nNext tracked release: **${allReleases[0]?.serviceName || 'None'}** (${allReleases[0]?.releaseDate || 'TBD'}).`,
+        };
+      }
+
+      if (/prepare/i.test(lower)) {
+        const classified = ttdServiceClassifier.classify(q);
+        if (mentionsBoth) {
+          return {
+            intent: 'prepare_both_accounts',
+            language,
+            toolsUsed: ['prepareBooking', 'validateBookingPreparation'],
+            citations: [{ title: 'TTD Official Booking Portal', url: 'https://ttdevasthanams.ap.gov.in/' }],
+            reply: `Independent booking preparation ready for **${classified?.serviceName || 'your selected service'}** across both accounts (${ttdAccounts.map((a) => a.friendlyName).join(' & ')}).\n\n**TTD Rule Notice:** Two accounts cannot blindly submit simultaneous bookings for the same quota without separate devotee IDs/eligibility. Each account maintains an independent state machine, requires separate OTP/login, and requires your explicit approval.`,
+            suggestedAction: {
+              type: 'open_booking_assistant',
+              serviceId: classified?.serviceId || 'suprabhatam',
+              ttdAccountId: primaryAcc?.id,
+            },
+          };
+        }
+        const targetAcc = mentionsSecondary ? secondaryAcc : mentionsPrimary ? primaryAcc : null;
+        if (!targetAcc) {
+          return {
+            intent: 'clarify_account',
+            language,
+            toolsUsed: ['prepareBooking'],
+            citations: [],
+            needsClarification: true,
+            clarificationOptions: ttdAccounts.map((a) => a.friendlyName),
+            reply: 'Which TTD account would you like to prepare this booking for (Primary, Secondary, or Both)?',
+          };
+        }
+        return {
+          intent: 'prepare_account_booking',
+          language,
+          toolsUsed: ['prepareBooking', 'validateBookingPreparation'],
+          citations: [{ title: 'TTD Official Booking Portal', url: 'https://ttdevasthanams.ap.gov.in/' }],
+          reply: `Prepared booking workflow for **${targetAcc.friendlyName}** (${targetAcc.gmailAddress}, ${targetAcc.maskedMobile}) — Service: **${classified?.serviceName || targetAcc.preferredSevas[0] || 'Select service'}**, Pilgrims: **${targetAcc.pilgrimCount}**.`,
+          suggestedAction: {
+            type: 'open_booking_assistant',
+            serviceId: classified?.serviceId || 'sed-300',
+            ttdAccountId: targetAcc.id,
+          },
+        };
+      }
+    }
 
     // 1. Personal memory save: "I prefer Suprabhata Seva and Thomala Seva"
     if (/\bi\s+prefer\b|\bmy\s+preferred\b|\bremember\s+that\b/i.test(lower)) {

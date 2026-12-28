@@ -114,6 +114,8 @@ export function initializeSchema(db: DatabaseSync): void {
 
     CREATE TABLE IF NOT EXISTS booking_records (
       id TEXT PRIMARY KEY,
+      ttd_account_id TEXT,
+      ttd_account_name TEXT,
       release_id TEXT,
       profile_id TEXT,
       service_id TEXT NOT NULL,
@@ -183,6 +185,45 @@ export function initializeSchema(db: DatabaseSync): void {
       id TEXT PRIMARY KEY,
       payload_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ttd_accounts (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      friendly_name TEXT NOT NULL,
+      account_role TEXT NOT NULL DEFAULT 'primary',
+      gmail_address TEXT NOT NULL,
+      masked_mobile TEXT NOT NULL,
+      ttd_account_label TEXT NOT NULL,
+      gmail_oauth_connected INTEGER NOT NULL DEFAULT 0,
+      gmail_oauth_scopes TEXT,
+      consent_given INTEGER NOT NULL DEFAULT 0,
+      consent_timestamp TEXT,
+      encrypted_profile_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS account_email_events (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      ttd_account_id TEXT NOT NULL,
+      gmail_address TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      detected_type TEXT NOT NULL,
+      booking_reference TEXT,
+      received_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS account_consent_records (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      ttd_account_id TEXT NOT NULL,
+      action TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      granted INTEGER NOT NULL,
+      recorded_at TEXT NOT NULL
     );
   `);
 }

@@ -63,6 +63,7 @@ import { BookingPreparationView } from './components/BookingPreparationView';
 import { KnowledgeCentreView } from './components/KnowledgeCentreView';
 import { PilgrimagePlannerView } from './components/PilgrimagePlannerView';
 import { ReleaseCalendarView } from './components/ReleaseCalendarView';
+import { TTDAccountsView, TTDAccountItem } from './components/TTDAccountsView';
 import { auth, signInWithGoogle, signOutUser } from './firebase';
 import { api, KnowledgeArticle } from './services/api';
 import {
@@ -112,6 +113,7 @@ export default function App() {
   const [sources, setSources] = useState<SourceCheckStatus[]>([]);
   const [services, setServices] = useState<TTDServiceItem[]>([]);
   const [knowledge, setKnowledge] = useState<KnowledgeArticle[]>([]);
+  const [ttdAccounts, setTtdAccounts] = useState<TTDAccountItem[]>([]);
   const [notifSettings, setNotifSettings] = useState<NotificationSettings | null>(null);
   const [workerHealth, setWorkerHealth] = useState<WorkerHealth | null>(null);
 
@@ -136,7 +138,7 @@ export default function App() {
   const [historyFilter, setHistoryFilter] = useState('all');
 
   const loadAll = useCallback(async () => {
-    const [rel, notifs, profs, bks, srcs, svcs, kb, nSet, health] = await Promise.all([
+    const [rel, notifs, profs, bks, srcs, svcs, kb, accs, nSet, health] = await Promise.all([
       api.getReleases(),
       api.getNotifications(),
       api.getProfiles().catch(() => []),
@@ -144,6 +146,7 @@ export default function App() {
       api.getSources(),
       api.getServices(),
       api.getKnowledge(),
+      api.getTTDAccounts().catch(() => []),
       api.getNotificationSettings(),
       api.getHealth(),
     ]);
@@ -156,6 +159,7 @@ export default function App() {
     setSources(srcs);
     setServices(svcs);
     setKnowledge(kb);
+    setTtdAccounts(accs);
     setNotifSettings(nSet);
     setWorkerHealth(health.worker);
   }, []);
@@ -743,9 +747,30 @@ export default function App() {
               </Card>
             )}
 
-            {/* 5: DEVOTEE PROFILES */}
+            {/* 5: DEVOTEE PROFILES & MY TTD ACCOUNTS */}
             {activeTab === 5 && (
-              <Grid container spacing={3}>
+              <Stack spacing={3}>
+                <TTDAccountsView
+                  accounts={ttdAccounts}
+                  onSaveAccount={async (payload) => {
+                    await api.saveTTDAccount(payload);
+                    await loadAll();
+                    setToast('Personal TTD account saved.');
+                  }}
+                  onDeleteAccount={async (id) => {
+                    await api.deleteTTDAccount(id);
+                    await loadAll();
+                    setToast('TTD account removed.');
+                  }}
+                  onPrepareForAccount={(acc) => {
+                    handleLaunchAssistant({
+                      serviceId: 'sed-300',
+                      serviceName: `₹300 Special Entry Darshan (${acc.friendlyName})`,
+                      pilgrimCount: acc.pilgrimCount,
+                    });
+                  }}
+                />
+                <Grid container spacing={3}>
                 <Grid size={{ xs: 12, md: 7 }}>
                   <Card>
                     <CardContent sx={{ p: 3 }}>
@@ -847,6 +872,7 @@ export default function App() {
                   </Card>
                 </Grid>
               </Grid>
+              </Stack>
             )}
 
             {/* 6: NOTIFICATION SETTINGS */}

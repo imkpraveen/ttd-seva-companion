@@ -17,6 +17,7 @@ import { MemoryManager } from './modules/MemoryManager.js';
 import { NotificationManager } from './modules/NotificationManager.js';
 import { ServiceCatalogueManager } from './modules/serviceCatalogue.js';
 import { SourceVerificationManager } from './modules/SourceVerificationManager.js';
+import { TTDAccountManager } from './modules/TTDAccountManager.js';
 import { UserPreferenceManager } from './modules/UserPreferenceManager.js';
 import { createApiRouter } from './routes/api.js';
 import { logger } from './utils/logger.js';
@@ -36,6 +37,7 @@ export function createApp(customDbPath?: string) {
   const history = new BookingHistoryManager(db);
   const assistant = new BookingAssistant(history, repo);
   const memory = new MemoryManager(repo);
+  const ttdAccounts = new TTDAccountManager(db);
 
   const monitor = new AnnouncementMonitor(db, sources, (event) => {
     const profile = preferences.getDefaultProfile();
@@ -59,7 +61,7 @@ export function createApp(customDbPath?: string) {
     }
   });
 
-  const agent = new AgentService(monitor, preferences, notifications, history, services, memory, repo);
+  const agent = new AgentService(monitor, preferences, notifications, history, services, memory, repo, ttdAccounts);
 
   const app = express();
   app.set('trust proxy', 1);
@@ -87,6 +89,7 @@ export function createApp(customDbPath?: string) {
     assistant,
     sources,
     agent,
+    ttdAccounts,
     memory,
     repo,
     lockManager,
