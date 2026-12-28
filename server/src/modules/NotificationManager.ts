@@ -13,6 +13,15 @@ import {
 import { logger } from '../utils/logger.js';
 import { formatIstHuman, nowIstIso, subtractMinutesIst } from '../utils/timezone.js';
 
+export type NotificationPriority = 'CRITICAL' | 'IMPORTANT' | 'INFORMATIONAL' | 'SYSTEM';
+
+export function getNotificationPriority(type: NotificationType): NotificationPriority {
+  if (type === 'release_live') return 'CRITICAL';
+  if (type === 'one_day_before' || type === 'thirty_minutes_before' || type === 'schedule_changed') return 'IMPORTANT';
+  if (type === 'announcement_detected') return 'INFORMATIONAL';
+  return 'SYSTEM';
+}
+
 const DEFAULT_SETTINGS: NotificationSettings = {
   oneDayReminder: true,
   thirtyMinReminder: true,

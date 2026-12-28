@@ -147,5 +147,42 @@ export function initializeSchema(db: DatabaseSync): void {
       value_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS booking_sessions (
+      session_id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      booking_record_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_memory (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      memory_key TEXT NOT NULL,
+      category TEXT NOT NULL,
+      value_json TEXT NOT NULL,
+      consent_given INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL,
+      UNIQUE(owner_id, memory_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_conversations (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      language TEXT NOT NULL DEFAULT 'en',
+      tools_json TEXT,
+      citations_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS system_health (
+      id TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 }

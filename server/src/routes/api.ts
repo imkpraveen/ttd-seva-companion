@@ -2,11 +2,14 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { DistributedLockManager } from '../db/firestoreAdmin.js';
-import { requireFirebaseAuth, requireSchedulerAuth } from '../middleware/auth.js';
+import { DataRepository } from '../db/repository.js';
+import { AuthenticatedRequest, requireFirebaseAuth, requireSchedulerAuth } from '../middleware/auth.js';
+import { createRateLimiter } from '../middleware/rateLimit.js';
 import { AgentService } from '../modules/AgentService.js';
 import { AnnouncementMonitor } from '../modules/AnnouncementMonitor.js';
 import { BookingAssistant } from '../modules/BookingAssistant.js';
 import { BookingHistoryManager } from '../modules/BookingHistoryManager.js';
+import { MemoryManager } from '../modules/MemoryManager.js';
 import { NotificationManager } from '../modules/NotificationManager.js';
 import { ServiceCatalogueManager } from '../modules/serviceCatalogue.js';
 import { SourceVerificationManager } from '../modules/SourceVerificationManager.js';
@@ -23,21 +26,35 @@ export interface AppModules {
   assistant: BookingAssistant;
   sources: SourceVerificationManager;
   agent: AgentService;
+  memory?: MemoryManager;
+  repo?: DataRepository;
   lockManager?: DistributedLockManager;
 }
 
 export function createApiRouter(modules: AppModules): Router {
   const router = Router();
+  const generalLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 120 });
+  const agentLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
 
+  router.use(generalLimiter);
+
+  // Minimal public liveness endpoint (no PII or internal telemetry)
   router.get('/health', (_req, res) => {
+    res.json({ ok: true, timezone: 'Asia/Kolkata' });
+  });
+
+  // Protected operational system health dashboard endpoint
+  router.get('/system/health', requireFirebaseAuth, async (_req, res) => {
+    const sys = modules.repo ? await modules.repo.getSystemHealth() : null;
     res.json({
       ok: true,
       timezone: 'Asia/Kolkata',
       worker: modules.monitor.getHealth(),
+      metrics: sys,
     });
   });
 
-  // Knowledge Centre
+  // Knowledge Centre (public static TTD rules & guidance)
   router.get('/knowledge', (_req, res) => {
     res.json(TTD_KNOWLEDGE_BASE);
   });
@@ -59,7 +76,21 @@ export function createApiRouter(modules: AppModules): Router {
         modules.notifications.scheduleRemindersForRelease(r, defaultProfile);
       }
       const dispatched = await modules.notifications.processDueNotifications(defaultProfile);
+      if (modules.repo) {
+        const cur = await modules.repo.getSystemHealth();
+        await modules.repo.updateSystemHealth({ monitorRunsTotal: cur.monitorRunsTotal + 1 });
+      }
       res.json({ ...result, dispatchedCount: dispatched.length, worker: modules.monitor.getHealth() });
+    } catch (err) {
+      if (modules.repo) {
+        const cur = await modules.repo.getSystemHealth();
+        await modules.repo.updateSystemHealth({
+          monitorRunsTotal: cur.monitorRunsTotal + 1,
+          monitorFailuresTotal: cur.monitorFailuresTotal + 1,
+          lastError: err instanceof Error ? err.message : String(err),
+        });
+      }
+      res.status(500).json({ error: 'Scheduled monitor run failed' });
     } finally {
       if (modules.lockManager) {
         await modules.lockManager.release('ttd-monitor-job', ownerId);
@@ -68,7 +99,7 @@ export function createApiRouter(modules: AppModules): Router {
   });
 
   // Services Catalogue
-  router.get('/services', (_req, res) => {
+  router.get('/services', requireFirebaseAuth, (_req, res) => {
     res.json(modules.services.listServices());
   });
 
@@ -87,15 +118,15 @@ export function createApiRouter(modules: AppModules): Router {
     res.json(updated);
   });
 
-  // Releases & Monitoring
-  router.get('/releases', (req, res) => {
+  // Releases & Monitoring (all protected by single-owner auth)
+  router.get('/releases', requireFirebaseAuth, (req, res) => {
     const category = typeof req.query.category === 'string' ? req.query.category : undefined;
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
     const search = typeof req.query.search === 'string' ? req.query.search : undefined;
     res.json(modules.monitor.listAnnouncements({ category, status, search }));
   });
 
-  router.get('/releases/history', (req, res) => {
+  router.get('/releases/history', requireFirebaseAuth, (req, res) => {
     const releaseId = typeof req.query.releaseId === 'string' ? req.query.releaseId : undefined;
     res.json(modules.monitor.getReleaseHistory(releaseId));
   });
@@ -122,17 +153,14 @@ export function createApiRouter(modules: AppModules): Router {
     res.json(updated);
   });
 
-  router.post('/releases/check', async (_req, res) => {
+  router.post('/releases/check', requireFirebaseAuth, async (_req, res) => {
     try {
       const result = await modules.monitor.runCheck();
       const defaultProfile = modules.preferences.getDefaultProfile();
       for (const r of [...result.newAnnouncements, ...result.changedAnnouncements]) {
         modules.notifications.scheduleRemindersForRelease(r, defaultProfile);
       }
-      res.json({
-        ...result,
-        worker: modules.monitor.getHealth(),
-      });
+      res.json({ ...result, worker: modules.monitor.getHealth() });
     } catch (err) {
       logger.error('Manual release check failed', { error: String(err) });
       res.status(500).json({ error: 'Release check failed' });
@@ -161,11 +189,11 @@ export function createApiRouter(modules: AppModules): Router {
   });
 
   // Source Verification
-  router.get('/sources', (_req, res) => {
+  router.get('/sources', requireFirebaseAuth, (_req, res) => {
     res.json(modules.sources.listSources());
   });
 
-  // Profiles & Preferences (Encrypted local storage)
+  // Profiles & Preferences
   router.get('/profiles', requireFirebaseAuth, (_req, res) => {
     res.json(modules.preferences.listProfiles());
   });
@@ -173,7 +201,7 @@ export function createApiRouter(modules: AppModules): Router {
   router.post('/profiles', requireFirebaseAuth, (req, res) => {
     const schema = z.object({
       id: z.string().optional(),
-      profileName: z.string().min(1),
+      profileName: z.string().min(1).max(100),
       isDefault: z.boolean().default(false),
       consentGiven: z.boolean(),
       preferredDarshanTypes: z.array(z.string()).default([]),
@@ -182,8 +210,8 @@ export function createApiRouter(modules: AppModules): Router {
       preferredDates: z.array(z.string()).default([]),
       preferredTimeSlots: z.array(z.string()).default([]),
       pilgrimCount: z.number().int().min(1).max(10).default(2),
-      preferredReportingLocation: z.string().default('Tirumala / ATC'),
-      accommodationPreference: z.string().default('None'),
+      preferredReportingLocation: z.string().max(120).default('Tirumala / ATC'),
+      accommodationPreference: z.string().max(120).default('None'),
       contactEmail: z.string().optional(),
       telegramChatId: z.string().optional(),
       notes: z.string().optional(),
@@ -201,17 +229,65 @@ export function createApiRouter(modules: AppModules): Router {
     }
   });
 
-  router.delete('/profiles/:id', (req, res) => {
-    const deleted = modules.preferences.deleteProfile(req.params.id);
+  router.delete('/profiles/:id', requireFirebaseAuth, (req, res) => {
+    const deleted = modules.preferences.deleteProfile(String(req.params.id));
+    res.json({ deleted });
+  });
+
+  // Personal Memory
+  router.get('/memory', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.memory) {
+      res.json([]);
+      return;
+    }
+    res.json(await modules.memory.getAll(req.user?.uid || 'local-dev-owner'));
+  });
+
+  router.post('/memory', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.memory) {
+      res.status(501).json({ error: 'Memory service unavailable' });
+      return;
+    }
+    const schema = z.object({
+      memoryKey: z.string().min(1).max(80),
+      category: z.enum(['seva', 'darshan', 'dates', 'pilgrims', 'travel', 'notifications', 'general']),
+      value: z.unknown(),
+      consentGiven: z.boolean(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const saved = await modules.memory.remember({
+        ownerId: req.user?.uid || 'local-dev-owner',
+        memoryKey: parsed.data.memoryKey,
+        category: parsed.data.category,
+        value: parsed.data.value ?? null,
+        consentGiven: parsed.data.consentGiven,
+      });
+      res.json(saved);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save memory' });
+    }
+  });
+
+  router.delete('/memory/:key', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.memory) {
+      res.json({ deleted: false });
+      return;
+    }
+    const deleted = await modules.memory.forget(req.user?.uid || 'local-dev-owner', String(req.params.key));
     res.json({ deleted });
   });
 
   // Notifications & SSE Stream
-  router.get('/notifications', (_req, res) => {
+  router.get('/notifications', requireFirebaseAuth, (_req, res) => {
     res.json(modules.notifications.listNotifications());
   });
 
-  router.get('/notifications/stream', (req, res) => {
+  router.get('/notifications/stream', requireFirebaseAuth, (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -231,8 +307,8 @@ export function createApiRouter(modules: AppModules): Router {
     });
   });
 
-  router.post('/notifications/schedule/:releaseId', (req, res) => {
-    const release = modules.monitor.getAnnouncementById(req.params.releaseId);
+  router.post('/notifications/schedule/:releaseId', requireFirebaseAuth, (req, res) => {
+    const release = modules.monitor.getAnnouncementById(String(req.params.releaseId));
     if (!release) {
       res.status(404).json({ error: 'Release announcement not found' });
       return;
@@ -242,7 +318,7 @@ export function createApiRouter(modules: AppModules): Router {
     res.json({ created });
   });
 
-  router.post('/notifications/:id/action', (req, res) => {
+  router.post('/notifications/:id/action', requireFirebaseAuth, (req, res) => {
     const schema = z.object({
       action: z.enum(['confirm', 'remind_later', 'skip']),
       snoozeMinutes: z.number().int().min(5).max(1440).optional(),
@@ -253,7 +329,7 @@ export function createApiRouter(modules: AppModules): Router {
       return;
     }
     const updated = modules.notifications.handleAction(
-      req.params.id,
+      String(req.params.id),
       parsed.data.action,
       parsed.data.snoozeMinutes
     );
@@ -264,28 +340,29 @@ export function createApiRouter(modules: AppModules): Router {
     res.json(updated);
   });
 
-  router.get('/settings/notifications', (_req, res) => {
+  router.get('/settings/notifications', requireFirebaseAuth, (_req, res) => {
     res.json(modules.notifications.getSettings());
   });
 
-  router.put('/settings/notifications', (req, res) => {
+  router.put('/settings/notifications', requireFirebaseAuth, (req, res) => {
     const updated = modules.notifications.updateSettings(req.body || {});
     res.json(updated);
   });
 
-  // Guided Booking Assistant
-  router.get('/assistant/sessions', (_req, res) => {
-    res.json(modules.assistant.listSessions());
+  // Guided Booking Assistant (persisted sessions!)
+  router.get('/assistant/sessions', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    res.json(await modules.assistant.listSessions(req.user?.uid || 'local-dev-owner'));
   });
 
-  router.post('/assistant/start', async (req, res) => {
+  router.post('/assistant/start', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
       releaseId: z.string().optional(),
-      serviceId: z.string().min(1),
-      serviceName: z.string().min(1),
+      serviceId: z.string().min(1).max(80),
+      serviceName: z.string().min(1).max(120),
       officialUrl: z.string().url().optional(),
       profileId: z.string().optional(),
       preferredDate: z.string().optional(),
+      pilgrimCount: z.number().int().min(1).max(10).optional(),
       launchBrowser: z.boolean().optional(),
     });
     const parsed = schema.safeParse(req.body);
@@ -299,19 +376,22 @@ export function createApiRouter(modules: AppModules): Router {
 
     const result = await modules.assistant.startGuidedSession({
       ...parsed.data,
+      ownerId: req.user?.uid || 'local-dev-owner',
       officialUrl: parsed.data.officialUrl || 'https://ttdevasthanams.ap.gov.in/',
       profile,
     });
     res.json(result);
   });
 
-  router.post('/assistant/:sessionId/step', (req, res) => {
+  router.post('/assistant/:sessionId/step', requireFirebaseAuth, async (req, res) => {
     const schema = z.object({
       action: z.enum([
         'mark_auth_done',
         'mark_slot_selected',
         'approve_summary',
         'mark_payment_opened',
+        'confirm',
+        'fail',
         'close',
       ]),
     });
@@ -320,7 +400,7 @@ export function createApiRouter(modules: AppModules): Router {
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const updated = modules.assistant.advanceStep(req.params.sessionId, parsed.data.action);
+    const updated = await modules.assistant.advanceStep(String(req.params.sessionId), parsed.data.action);
     if (!updated) {
       res.status(404).json({ error: 'Guided session not found' });
       return;
@@ -329,12 +409,12 @@ export function createApiRouter(modules: AppModules): Router {
   });
 
   // Booking History & Confirmation Tracking
-  router.get('/bookings', (req, res) => {
+  router.get('/bookings', requireFirebaseAuth, (req, res) => {
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
     res.json(modules.history.listBookings(status));
   });
 
-  router.post('/bookings', (req, res) => {
+  router.post('/bookings', requireFirebaseAuth, (req, res) => {
     const schema = z.object({
       releaseId: z.string().optional(),
       profileId: z.string().optional(),
@@ -358,8 +438,8 @@ export function createApiRouter(modules: AppModules): Router {
     res.json(modules.history.createBooking(parsed.data));
   });
 
-  router.patch('/bookings/:id', (req, res) => {
-    const updated = modules.history.updateConfirmation(req.params.id, req.body || {});
+  router.patch('/bookings/:id', requireFirebaseAuth, (req, res) => {
+    const updated = modules.history.updateConfirmation(String(req.params.id), req.body || {});
     if (!updated) {
       res.status(404).json({ error: 'Booking record not found' });
       return;
@@ -367,16 +447,24 @@ export function createApiRouter(modules: AppModules): Router {
     res.json(updated);
   });
 
-  // Natural Language Agent
-  router.post('/agent/query', async (req, res) => {
-    const schema = z.object({ query: z.string().min(1) });
+  // Personal AI Agent (rate-limited + authenticated)
+  router.post('/agent/query', agentLimiter, requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    const schema = z.object({ query: z.string().min(1).max(1000) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const response = await modules.agent.handleQuery(parsed.data.query);
+    const response = await modules.agent.handleQuery(parsed.data.query, req.user?.uid || 'local-dev-owner');
     res.json(response);
+  });
+
+  router.get('/agent/history', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.repo) {
+      res.json([]);
+      return;
+    }
+    res.json(await modules.repo.listConversationMessages(req.user?.uid || 'local-dev-owner'));
   });
 
   return router;

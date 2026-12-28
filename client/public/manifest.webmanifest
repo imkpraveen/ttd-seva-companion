@@ -1,0 +1,22 @@
+{
+  "name": "TTD Seva Companion",
+  "short_name": "TTD Seva",
+  "description": "Personal Cloud AI Booking & Release Monitoring Agent for TTD",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FCF8F2",
+  "theme_color": "#6D1D2B",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/icon-192.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml"
+    }
+  ]
+}

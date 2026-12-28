@@ -1,33 +1,30 @@
 import { NextFunction, Request, Response } from 'express';
 import { config } from '../config/env.js';
 import { getFirebaseAdmin } from '../db/firestoreAdmin.js';
+import { logger } from '../utils/logger.js';
 
 export interface AuthenticatedRequest extends Request {
   user?: {
     uid: string;
     email?: string;
   };
+  correlationId?: string;
 }
 
-export async function optionalFirebaseAuth(
-  req: AuthenticatedRequest,
-  _res: Response,
-  next: NextFunction
-): Promise<void> {
-  const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
-    const fb = getFirebaseAdmin();
-    if (fb && token) {
-      try {
-        const decoded = await fb.auth.verifyIdToken(token);
-        req.user = { uid: decoded.uid, email: decoded.email };
-      } catch {
-        // Invalid token ignored in optional middleware
-      }
-    }
+export function isAuthorizedOwner(
+  uid: string,
+  email?: string,
+  emailVerified?: boolean,
+  ownerUid: string = config.ownerUid,
+  ownerEmail: string = config.ownerEmail
+): boolean {
+  if (ownerUid) {
+    return uid === ownerUid;
   }
-  next();
+  if (ownerEmail) {
+    return Boolean(emailVerified && email && email.toLowerCase() === ownerEmail.toLowerCase());
+  }
+  return false;
 }
 
 export async function requireFirebaseAuth(
@@ -36,12 +33,22 @@ export async function requireFirebaseAuth(
   next: NextFunction
 ): Promise<void> {
   const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith('Bearer ')) {
-    const token = authHeader.slice(7).trim();
+  const queryToken = typeof req.query.token === 'string' ? req.query.token : undefined;
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : queryToken;
+
+  if (token) {
     const fb = getFirebaseAdmin();
-    if (fb && token) {
+    if (fb) {
       try {
         const decoded = await fb.auth.verifyIdToken(token);
+        if (!isAuthorizedOwner(decoded.uid, decoded.email, decoded.email_verified)) {
+          logger.warn('Unauthorized non-owner access attempt blocked', {
+            correlationId: req.correlationId,
+            path: req.path,
+          });
+          res.status(403).json({ error: 'Forbidden: this personal agent is restricted to its authorized owner.' });
+          return;
+        }
         req.user = { uid: decoded.uid, email: decoded.email };
         next();
         return;
@@ -53,12 +60,12 @@ export async function requireFirebaseAuth(
   }
 
   if (config.allowLocalDevAuthBypass) {
-    req.user = { uid: 'local-dev-user' };
+    req.user = { uid: config.ownerUid || 'local-dev-owner', email: config.ownerEmail };
     next();
     return;
   }
 
-  res.status(401).json({ error: 'Authentication required. Please sign in with Google.' });
+  res.status(401).json({ error: 'Authentication required. Please sign in with your authorized Google account.' });
 }
 
 export function requireSchedulerAuth(req: Request, res: Response, next: NextFunction): void {
@@ -72,7 +79,6 @@ export function requireSchedulerAuth(req: Request, res: Response, next: NextFunc
     return;
   }
 
-  // In local dev without SCHEDULER_SECRET set, allow localhost calls only
   if (!config.isProduction) {
     next();
     return;

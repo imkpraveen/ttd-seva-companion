@@ -1,22 +1,24 @@
 import crypto from 'node:crypto';
 import { config } from '../config/env.js';
+import { DataRepository } from '../db/repository.js';
 import { BookingProfile, BookingRecord } from '../types/domain.js';
 import { logger } from '../utils/logger.js';
 import { nowIstIso } from '../utils/timezone.js';
 import { BookingHistoryManager } from './BookingHistoryManager.js';
 
 export type GuidedStepState =
-  | 'prepared'
-  | 'awaiting_user_auth'
-  | 'selecting_date_slot'
-  | 'awaiting_final_approval'
-  | 'awaiting_manual_payment'
-  | 'manual_fallback'
-  | 'completed'
-  | 'closed';
+  | 'DRAFT'
+  | 'PREPARING'
+  | 'READY'
+  | 'AWAITING_USER'
+  | 'IN_PROGRESS'
+  | 'CONFIRMED'
+  | 'FAILED'
+  | 'CANCELLED';
 
 export interface GuidedBookingSession {
   sessionId: string;
+  ownerId: string;
   bookingRecordId: string;
   serviceId: string;
   serviceName: string;
@@ -35,20 +37,25 @@ export interface GuidedBookingSession {
 }
 
 export class BookingAssistant {
-  private sessions = new Map<string, GuidedBookingSession>();
   private browsers = new Map<string, { browser: { close: () => Promise<void> } }>();
 
-  constructor(private readonly history: BookingHistoryManager) {}
+  constructor(
+    private readonly history: BookingHistoryManager,
+    private readonly repo?: DataRepository
+  ) {}
 
-  listSessions(): GuidedBookingSession[] {
-    return Array.from(this.sessions.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  async listSessions(ownerId: string = 'local-dev-owner'): Promise<GuidedBookingSession[]> {
+    if (!this.repo) return [];
+    return this.repo.listBookingSessions<GuidedBookingSession>(ownerId);
   }
 
-  getSession(sessionId: string): GuidedBookingSession | null {
-    return this.sessions.get(sessionId) || null;
+  async getSession(sessionId: string): Promise<GuidedBookingSession | null> {
+    if (!this.repo) return null;
+    return this.repo.getBookingSession<GuidedBookingSession>(sessionId);
   }
 
   async startGuidedSession(input: {
+    ownerId?: string;
     releaseId?: string;
     serviceId: string;
     serviceName: string;
@@ -58,6 +65,7 @@ export class BookingAssistant {
     pilgrimCount?: number;
     launchBrowser?: boolean;
   }): Promise<{ session: GuidedBookingSession; booking: BookingRecord }> {
+    const ownerId = input.ownerId || 'local-dev-owner';
     const preferredDate = input.preferredDate || input.profile?.preferredDates?.[0] || 'Select on TTD portal';
     const preferredTimeSlot = input.profile?.preferredTimeSlots?.[0] || 'Morning (09:00 - 11:00 IST)';
     const pilgrimCount = Math.max(1, Math.min(10, input.pilgrimCount ?? input.profile?.pilgrimCount ?? 2));
@@ -80,6 +88,7 @@ export class BookingAssistant {
     const now = nowIstIso();
     const session: GuidedBookingSession = {
       sessionId: crypto.randomUUID(),
+      ownerId,
       bookingRecordId: booking.id,
       serviceId: input.serviceId,
       serviceName: input.serviceName,
@@ -88,7 +97,7 @@ export class BookingAssistant {
       preferredTimeSlot,
       pilgrimCount,
       reportingLocation,
-      state: 'awaiting_user_auth',
+      state: 'AWAITING_USER',
       mode: 'manual_guided',
       requiresManualAction: true,
       manualReason: 'Authenticate directly on the official TTD portal (OTP / CAPTCHA must always be completed by you).',
@@ -118,7 +127,7 @@ export class BookingAssistant {
         session.mode = hasBotGate ? 'manual_guided' : 'playwright';
         session.checklist[0].completed = true;
         if (hasBotGate) {
-          session.state = 'manual_fallback';
+          session.state = 'AWAITING_USER';
           session.manualReason =
             'TTD portal presented a CAPTCHA or verification check. Switched gracefully to guided manual workflow.';
         }
@@ -127,47 +136,64 @@ export class BookingAssistant {
           error: err instanceof Error ? err.message : String(err),
         });
         session.mode = 'manual_guided';
-        session.state = 'manual_fallback';
+        session.state = 'READY';
         session.manualReason =
-          'Interactive browser automation is unavailable in this environment; open the official TTD URL directly in your browser and follow the guided steps.';
+          'Interactive browser automation is unavailable in cloud mode; open the official TTD URL in your browser and follow the guided steps.';
       }
     }
 
-    this.sessions.set(session.sessionId, session);
+    if (this.repo) {
+      await this.repo.saveBookingSession(
+        session.sessionId,
+        ownerId,
+        booking.id,
+        session.state,
+        session,
+        now
+      );
+    }
+
     return { session, booking };
   }
 
-  advanceStep(
+  async advanceStep(
     sessionId: string,
-    action: 'mark_auth_done' | 'mark_slot_selected' | 'approve_summary' | 'mark_payment_opened' | 'close'
-  ): GuidedBookingSession | null {
-    const session = this.sessions.get(sessionId);
+    action: 'mark_auth_done' | 'mark_slot_selected' | 'approve_summary' | 'mark_payment_opened' | 'confirm' | 'fail' | 'close'
+  ): Promise<GuidedBookingSession | null> {
+    const session = await this.getSession(sessionId);
     if (!session) return null;
 
     if (action === 'mark_auth_done') {
       session.checklist[0].completed = true;
       session.checklist[1].completed = true;
-      session.state = 'selecting_date_slot';
+      session.state = 'IN_PROGRESS';
     } else if (action === 'mark_slot_selected') {
       session.checklist[2].completed = true;
-      session.state = 'awaiting_final_approval';
+      session.state = 'AWAITING_USER';
     } else if (action === 'approve_summary') {
       session.checklist[3].completed = true;
-      session.state = 'awaiting_manual_payment';
+      session.state = 'AWAITING_USER';
       this.history.updateConfirmation(session.bookingRecordId, {
         status: 'awaiting_payment',
         paymentStatus: 'pending_verification',
       });
     } else if (action === 'mark_payment_opened') {
       // Never assume confirmed merely because payment page was opened!
-      session.state = 'awaiting_manual_payment';
+      session.state = 'AWAITING_USER';
       this.history.updateConfirmation(session.bookingRecordId, {
         status: 'awaiting_payment',
         paymentStatus: 'pending_verification',
         confirmationNotes: 'Payment page opened; awaiting explicit user payment verification and booking reference.',
       });
+    } else if (action === 'confirm') {
+      session.checklist[4].completed = true;
+      session.state = 'CONFIRMED';
+    } else if (action === 'fail') {
+      session.state = 'FAILED';
     } else if (action === 'close') {
-      session.state = 'closed';
+      if (session.state !== 'CONFIRMED' && session.state !== 'FAILED') {
+        session.state = 'CANCELLED';
+      }
       const active = this.browsers.get(sessionId);
       if (active) {
         active.browser.close().catch(() => undefined);
@@ -176,6 +202,16 @@ export class BookingAssistant {
     }
 
     session.updatedAt = nowIstIso();
+    if (this.repo) {
+      await this.repo.saveBookingSession(
+        session.sessionId,
+        session.ownerId,
+        session.bookingRecordId,
+        session.state,
+        session,
+        session.updatedAt
+      );
+    }
     return session;
   }
 }

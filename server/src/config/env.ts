@@ -40,6 +40,15 @@ export const config = {
   allowLocalDevAuthBypass: !isProduction && process.env.ALLOW_LOCAL_DEV_BYPASS !== 'false',
   enableLocalCron: !isProduction && process.env.ENABLE_LOCAL_CRON === 'true',
   schedulerSecret: process.env.SCHEDULER_SECRET || '',
+  ownerUid: process.env.OWNER_UID || '',
+  ownerEmail: process.env.OWNER_EMAIL || 'praveenkumarkaruppan@gmail.com',
+  allowedOrigins: (
+    process.env.ALLOWED_ORIGINS ||
+    'https://ttd-seva-companion.cloud.run,https://ttd-seva-companion-27098236320.asia-southeast1.run.app,http://localhost:5173,http://localhost:8080'
+  )
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean),
   dbPath: process.env.DB_PATH
     ? path.resolve(process.env.DB_PATH)
     : path.resolve(__dirname, '../../data/ttd-companion.db'),

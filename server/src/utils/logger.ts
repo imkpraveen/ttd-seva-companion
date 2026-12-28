@@ -37,29 +37,27 @@ export function redactSensitive(obj: unknown): unknown {
   return obj;
 }
 
+function emit(severity: 'INFO' | 'WARNING' | 'ERROR', message: string, meta?: Record<string, unknown>) {
+  const entry = {
+    severity,
+    timestamp: new Date().toISOString(),
+    message,
+    ...(meta ? (redactSensitive(meta) as Record<string, unknown>) : {}),
+  };
+  const line = JSON.stringify(entry);
+  if (severity === 'ERROR') console.error(line);
+  else if (severity === 'WARNING') console.warn(line);
+  else console.log(line);
+}
+
 export const logger = {
-  info(message: string, meta?: unknown) {
-    const ts = new Date().toISOString();
-    if (meta !== undefined) {
-      console.log(`[${ts}] [INFO] ${message}`, JSON.stringify(redactSensitive(meta)));
-    } else {
-      console.log(`[${ts}] [INFO] ${message}`);
-    }
+  info(message: string, meta?: Record<string, unknown>) {
+    emit('INFO', message, meta);
   },
-  warn(message: string, meta?: unknown) {
-    const ts = new Date().toISOString();
-    if (meta !== undefined) {
-      console.warn(`[${ts}] [WARN] ${message}`, JSON.stringify(redactSensitive(meta)));
-    } else {
-      console.warn(`[${ts}] [WARN] ${message}`);
-    }
+  warn(message: string, meta?: Record<string, unknown>) {
+    emit('WARNING', message, meta);
   },
-  error(message: string, meta?: unknown) {
-    const ts = new Date().toISOString();
-    if (meta !== undefined) {
-      console.error(`[${ts}] [ERROR] ${message}`, JSON.stringify(redactSensitive(meta)));
-    } else {
-      console.error(`[${ts}] [ERROR] ${message}`);
-    }
+  error(message: string, meta?: Record<string, unknown>) {
+    emit('ERROR', message, meta);
   },
 };

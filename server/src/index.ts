@@ -7,10 +7,13 @@ import cron from 'node-cron';
 import { config } from './config/env.js';
 import { getDatabase } from './db/database.js';
 import { DistributedLockManager } from './db/firestoreAdmin.js';
+import { DataRepository } from './db/repository.js';
+import { attachCorrelationId } from './middleware/rateLimit.js';
 import { AgentService } from './modules/AgentService.js';
 import { AnnouncementMonitor } from './modules/AnnouncementMonitor.js';
 import { BookingAssistant } from './modules/BookingAssistant.js';
 import { BookingHistoryManager } from './modules/BookingHistoryManager.js';
+import { MemoryManager } from './modules/MemoryManager.js';
 import { NotificationManager } from './modules/NotificationManager.js';
 import { ServiceCatalogueManager } from './modules/serviceCatalogue.js';
 import { SourceVerificationManager } from './modules/SourceVerificationManager.js';
@@ -24,13 +27,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export function createApp(customDbPath?: string) {
   const db = getDatabase(customDbPath);
+  const repo = new DataRepository(db);
   const lockManager = new DistributedLockManager(db);
   const services = new ServiceCatalogueManager(db);
   const sources = new SourceVerificationManager(db);
   const preferences = new UserPreferenceManager(db);
   const notifications = new NotificationManager(db);
   const history = new BookingHistoryManager(db);
-  const assistant = new BookingAssistant(history);
+  const assistant = new BookingAssistant(history, repo);
+  const memory = new MemoryManager(repo);
 
   const monitor = new AnnouncementMonitor(db, sources, (event) => {
     const profile = preferences.getDefaultProfile();
@@ -54,10 +59,23 @@ export function createApp(customDbPath?: string) {
     }
   });
 
-  const agent = new AgentService(monitor, preferences, notifications, history);
+  const agent = new AgentService(monitor, preferences, notifications, history, services, memory, repo);
 
   const app = express();
-  app.use(cors());
+  app.set('trust proxy', 1);
+  app.use(attachCorrelationId);
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || config.allowedOrigins.includes(origin)) {
+          callback(null, true);
+        } else {
+          callback(new Error('Origin not allowed by CORS'));
+        }
+      },
+      credentials: true,
+    })
+  );
   app.use(express.json({ limit: '1mb' }));
 
   app.use('/api', createApiRouter({
@@ -69,6 +87,8 @@ export function createApp(customDbPath?: string) {
     assistant,
     sources,
     agent,
+    memory,
+    repo,
     lockManager,
   }));
 
@@ -80,7 +100,7 @@ export function createApp(customDbPath?: string) {
     });
   }
 
-  return { app, monitor, notifications, preferences, lockManager };
+  return { app, monitor, notifications, preferences, lockManager, repo };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -88,8 +108,6 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   const { app, monitor, notifications, preferences } = createApp();
 
-  // Only run in-process cron in single-machine local dev when explicitly enabled.
-  // In Cloud Run production, Cloud Scheduler invokes /api/internal/monitor/run or worker.ts.
   if (config.enableLocalCron) {
     const intervalMin = config.monitorIntervalMinutes;
     const cronExpr = `*/${intervalMin} * * * *`;
@@ -116,8 +134,11 @@ if (isMain) {
   }
 
   app.listen(config.port, config.host, () => {
-    logger.info(
-      `TTD Seva Companion web server listening on http://${config.host}:${config.port} (env=${config.nodeEnv}, TZ=${config.timezone})`
-    );
+    logger.info('TTD Seva Companion web server started', {
+      host: config.host,
+      port: config.port,
+      env: config.nodeEnv,
+      timezone: config.timezone,
+    });
   });
 }

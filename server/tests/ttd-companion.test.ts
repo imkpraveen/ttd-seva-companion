@@ -159,8 +159,10 @@ test('NotificationManager schedules reminders without duplicates', async () => {
 
 test('BookingAssistant never auto-confirms when payment page opens and logger redacts PII', async () => {
   const db = getDatabase(':memory:');
+  const { DataRepository } = await import('../src/db/repository.js');
+  const repo = new DataRepository(db);
   const history = new BookingHistoryManager(db);
-  const assistant = new BookingAssistant(history);
+  const assistant = new BookingAssistant(history, repo);
 
   const { session, booking } = await assistant.startGuidedSession({
     serviceId: 'sed-300',
@@ -169,7 +171,7 @@ test('BookingAssistant never auto-confirms when payment page opens and logger re
     launchBrowser: false,
   });
 
-  assistant.advanceStep(session.sessionId, 'mark_payment_opened');
+  await assistant.advanceStep(session.sessionId, 'mark_payment_opened');
   const updated = history.getBookingById(booking.id)!;
   assert.equal(updated.status, 'awaiting_payment');
   assert.equal(updated.paymentStatus, 'pending_verification');

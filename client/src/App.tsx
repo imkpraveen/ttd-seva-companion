@@ -163,37 +163,46 @@ export default function App() {
   useEffect(() => {
     let unsubProfiles: (() => void) | null = null;
     let unsubBookings: (() => void) | null = null;
+    let es: EventSource | null = null;
 
-    const unsubAuth = onAuthStateChanged(auth, (user) => {
+    const unsubAuth = onAuthStateChanged(auth, async (user) => {
       setAuthUser(user);
       setAuthPopupFallback(false);
       unsubProfiles?.();
       unsubBookings?.();
+      es?.close();
       unsubProfiles = null;
       unsubBookings = null;
+      es = null;
+
       if (user) {
         unsubProfiles = subscribeUserProfiles(user.uid, (list) => setProfiles(list));
         unsubBookings = subscribeUserBookings(user.uid, (list) => setBookings(list));
+        loadAll().catch(() => undefined);
+
+        const token = await user.getIdToken().catch(() => '');
+        if (token) {
+          es = new EventSource(`/api/notifications/stream?token=${encodeURIComponent(token)}`);
+          es.onmessage = (ev) => {
+            try {
+              const item = JSON.parse(ev.data) as NotificationItem;
+              setToast(item.title);
+              if ('Notification' in window && Notification.permission === 'granted') {
+                new Notification(item.title, { body: item.message });
+              }
+              loadAll().catch(() => undefined);
+            } catch {
+              // ignore
+            }
+          };
+        }
+      } else {
+        api.getKnowledge().then(setKnowledge).catch(() => undefined);
       }
     });
 
-    loadAll().catch((err) => setToast(err.message));
-
-    const es = new EventSource('/api/notifications/stream');
-    es.onmessage = (ev) => {
-      try {
-        const item = JSON.parse(ev.data) as NotificationItem;
-        setToast(item.title);
-        if ('Notification' in window && Notification.permission === 'granted') {
-          new Notification(item.title, { body: item.message });
-        }
-        loadAll().catch(() => undefined);
-      } catch {
-        // ignore
-      }
-    };
     return () => {
-      es.close();
+      es?.close();
       unsubAuth();
       unsubProfiles?.();
       unsubBookings?.();
@@ -938,22 +947,24 @@ export default function App() {
           </Container>
         </Box>
 
-        {/* Mobile Bottom Navigation */}
+        {/* Mobile Bottom Navigation: Home | Releases | AI | Bookings | Profile */}
         {isMobile && (
           <Paper sx={{ position: 'fixed', bottom: 0, left: 0, right: 0, zIndex: 1200 }} elevation={4}>
             <BottomNavigation
               showLabels
-              value={activeTab <= 3 ? activeTab : activeTab === 8 ? 4 : 0}
+              value={
+                activeTab === 0 ? 0 : activeTab === 2 ? 1 : activeTab === 1 ? 2 : activeTab === 3 || activeTab === 4 ? 3 : 4
+              }
               onChange={(_, newValue) => {
-                if (newValue === 4) setMobileDrawerOpen(true);
-                else setActiveTab(newValue);
+                const map = [0, 2, 1, 3, 5];
+                setActiveTab(map[newValue] ?? 0);
               }}
             >
               <BottomNavigationAction label="Home" icon={<DashboardIcon />} />
+              <BottomNavigationAction label="Releases" icon={<CalendarMonth />} />
               <BottomNavigationAction label="AI" icon={<AutoAwesome />} />
-              <BottomNavigationAction label="Calendar" icon={<CalendarMonth />} />
-              <BottomNavigationAction label="Prepare" icon={<EventAvailable />} />
-              <BottomNavigationAction label="More" icon={<MenuIcon />} />
+              <BottomNavigationAction label="Bookings" icon={<EventAvailable />} />
+              <BottomNavigationAction label="Profile" icon={<Person />} />
             </BottomNavigation>
           </Paper>
         )}
