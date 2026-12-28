@@ -58,6 +58,7 @@ import {
 } from '@mui/material';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { AgentBar } from './components/AgentBar';
+import { AgentCommandCentreView } from './components/AgentCommandCentreView';
 import { AgenticBookingView } from './components/AgenticBookingView';
 import { BookingAssistantDialog } from './components/BookingAssistantDialog';
 import { BookingPreparationView } from './components/BookingPreparationView';
@@ -646,20 +647,23 @@ export default function App() {
               </Grid>
             )}
 
-            {/* 1: AI ASSISTANT */}
+            {/* 1: AI ASSISTANT & AGENT COMMAND CENTRE */}
             {activeTab === 1 && (
-              <Card>
-                <CardContent sx={{ p: 3 }}>
-                  <Typography variant="h6" gutterBottom>
-                    Multilingual TTD Assistant Capabilities
-                  </Typography>
-                  <Typography variant="body2" color="text.secondary">
-                    Ask in English, Telugu, or Tamil about upcoming Darshan & Seva releases, e-DIP schedules, dress code,
-                    accommodation, or Tirumala travel planning. Answers include official source citations and never
-                    invent unconfirmed release dates.
-                  </Typography>
-                </CardContent>
-              </Card>
+              <Stack spacing={3}>
+                <AgentCommandCentreView accounts={ttdAccounts} onRefreshAll={loadAll} />
+                <Card>
+                  <CardContent sx={{ p: 3 }}>
+                    <Typography variant="h6" gutterBottom>
+                      Multilingual TTD Assistant Capabilities
+                    </Typography>
+                    <Typography variant="body2" color="text.secondary">
+                      Ask in English, Telugu, or Tamil about upcoming Darshan & Seva releases, e-DIP schedules, dress code,
+                      accommodation, or Tirumala travel planning. Answers include official source citations and never
+                      invent unconfirmed release dates.
+                    </Typography>
+                  </CardContent>
+                </Card>
+              </Stack>
             )}
 
             {/* 2: RELEASE CALENDAR */}

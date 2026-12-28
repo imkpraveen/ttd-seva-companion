@@ -6,11 +6,13 @@ import { DataRepository } from '../db/repository.js';
 import { AuthenticatedRequest, requireFirebaseAuth, requireSchedulerAuth } from '../middleware/auth.js';
 import { createRateLimiter } from '../middleware/rateLimit.js';
 import { AgentService } from '../modules/AgentService.js';
+import { AgentTaskEngine } from '../modules/AgentTaskEngine.js';
 import { AnnouncementMonitor } from '../modules/AnnouncementMonitor.js';
 import { BookingAssistant } from '../modules/BookingAssistant.js';
 import { BookingHistoryManager } from '../modules/BookingHistoryManager.js';
 import { BookingWorkflowEngine } from '../modules/BookingWorkflowEngine.js';
 import { CloudBrowserAgent } from '../modules/CloudBrowserAgent.js';
+import { FamilyApplicantManager } from '../modules/FamilyApplicantManager.js';
 import { MemoryManager } from '../modules/MemoryManager.js';
 import { NotificationManager } from '../modules/NotificationManager.js';
 import { ServiceCatalogueManager } from '../modules/serviceCatalogue.js';
@@ -35,6 +37,8 @@ export interface AppModules {
   lockManager?: DistributedLockManager;
   workflowEngine?: BookingWorkflowEngine;
   browserAgent?: CloudBrowserAgent;
+  taskEngine?: AgentTaskEngine;
+  applicants?: FamilyApplicantManager;
 }
 
 export function createApiRouter(modules: AppModules): Router {
@@ -867,6 +871,132 @@ export function createApiRouter(modules: AppModules): Router {
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : 'Could not clear safety lock' });
     }
+  });
+
+  // Family Applicant Profiles (Primary Owner & Secondary Family)
+  router.get('/applicants', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.applicants) {
+      res.json([]);
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    const ttdAccountId = typeof req.query.ttdAccountId === 'string' ? req.query.ttdAccountId : undefined;
+    res.json(await modules.applicants.listApplicants(ownerId, ttdAccountId));
+  });
+
+  router.post('/applicants', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.applicants) {
+      res.status(404).json({ error: 'Applicant manager unavailable' });
+      return;
+    }
+    const schema = z.object({
+      id: z.string().optional(),
+      ttdAccountId: z.string().min(1),
+      accountRole: z.enum(['primary', 'secondary']),
+      fullName: z.string().min(2).max(120),
+      age: z.number().int().min(1).max(120),
+      gender: z.enum(['Male', 'Female', 'Other']),
+      idProofType: z.enum(['Aadhaar_Masked', 'Passport', 'VoterID', 'PAN', 'DrivingLicense']),
+      idProofLast4: z.string().min(4).max(20),
+      contactPhone: z.string().min(4).max(20),
+      contactEmail: z.string().email(),
+      isOwner: z.boolean().optional(),
+      consentGiven: z.boolean(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    try {
+      res.status(201).json(await modules.applicants.upsertApplicant({ ...parsed.data, ownerId }));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to save applicant' });
+    }
+  });
+
+  // Persistent Agent Tasks (e-DIP & Seva State Machine)
+  router.get('/agent/tasks', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.taskEngine) {
+      res.json([]);
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    const serviceId = typeof req.query.serviceId === 'string' ? req.query.serviceId : undefined;
+    const ttdAccountId = typeof req.query.ttdAccountId === 'string' ? req.query.ttdAccountId : undefined;
+    res.json(await modules.taskEngine.listTasks(ownerId, { serviceId, ttdAccountId }));
+  });
+
+  router.post('/agent/tasks/:id/advance', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.taskEngine) {
+      res.status(404).json({ error: 'Task engine unavailable' });
+      return;
+    }
+    const schema = z.object({
+      toState: z.enum([
+        'ANNOUNCED',
+        'REGISTRATION_OPEN',
+        'REGISTRATION_CLOSED',
+        'APPLICATION_PREPARED',
+        'AWAITING_HUMAN_ACTION',
+        'APPLICATION_SUBMITTED',
+        'LOTTERY_RESULT_PUBLISHED',
+        'SELECTED',
+        'NOT_SELECTED',
+        'PAYMENT_PENDING',
+        'CONFIRMED',
+        'CANCELLED',
+        'FAILED',
+      ]),
+      reason: z.string().min(1).max(300),
+      approvalGranted: z.boolean().optional(),
+      acknowledgementRef: z.string().optional(),
+      paymentDeadline: z.string().optional(),
+      bookingReference: z.string().optional(),
+      confirmationEvidence: z.string().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    try {
+      const updated = await modules.taskEngine.advanceTask(String(req.params.id), ownerId, parsed.data);
+      if (updated.state === 'CONFIRMED' && updated.bookingReference) {
+        modules.history.createBooking({
+          ttdAccountId: updated.ttdAccountId,
+          ttdAccountName: updated.ttdAccountName,
+          serviceId: updated.serviceId,
+          serviceName: updated.serviceName,
+          bookingReference: updated.bookingReference,
+          darshanOrSevaDate: updated.bookingMonth,
+          pilgrimCount: Math.max(1, updated.applicantIds.length),
+          officialUrl: updated.officialPortalUrl,
+          status: 'confirmed',
+          paymentStatus: 'paid',
+          confirmationNotes: `Task ${updated.taskId} confirmed (${updated.confirmationEvidence || ''})`,
+        });
+      }
+      res.json(updated);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Could not advance task' });
+    }
+  });
+
+  // Notification Channel Delivery Testing (In-app, Email, SMS, Telegram)
+  router.post('/notifications/test', requireFirebaseAuth, async (req, res) => {
+    const schema = z.object({
+      channel: z.enum(['in_app', 'email', 'sms', 'telegram']),
+      target: z.string().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    res.json(await modules.notifications.testChannelDelivery(parsed.data.channel, parsed.data.target));
   });
 
   return router;

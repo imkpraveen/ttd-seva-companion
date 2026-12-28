@@ -430,6 +430,109 @@ export class NotificationManager {
     return false;
   }
 
+  private async sendSms(item: NotificationItem, toPhone?: string): Promise<boolean> {
+    const webhookUrl = process.env.SMS_WEBHOOK_URL?.trim();
+    const targetPhone = toPhone || process.env.ALERT_SMS_TO?.trim();
+    if (!webhookUrl || !targetPhone) return false;
+
+    const priority = getNotificationPriority(item.type);
+    try {
+      const resp = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to: targetPhone, message: `[TTD Seva Companion] ${item.title}: ${item.message}` }),
+      });
+      await this.repo?.recordNotificationAttempt({
+        id: crypto.randomUUID(),
+        notificationId: item.id,
+        channel: 'sms',
+        priority,
+        deliveryStatus: resp.ok ? 'sent' : 'failed',
+        attempt: 1,
+        providerAck: resp.ok ? `sms_webhook:${resp.status}` : null,
+        errorMessage: resp.ok ? null : `HTTP ${resp.status}`,
+        recordedAt: nowIstIso(),
+      });
+      return resp.ok;
+    } catch (err) {
+      await this.repo?.recordNotificationAttempt({
+        id: crypto.randomUUID(),
+        notificationId: item.id,
+        channel: 'sms',
+        priority,
+        deliveryStatus: 'failed',
+        attempt: 1,
+        errorMessage: err instanceof Error ? err.message : String(err),
+        recordedAt: nowIstIso(),
+      });
+      return false;
+    }
+  }
+
+  async testChannelDelivery(
+    channel: 'in_app' | 'email' | 'sms' | 'telegram',
+    target?: string
+  ): Promise<{ channel: string; configured: boolean; delivered: boolean; detail: string }> {
+    const sample: NotificationItem = {
+      id: `test-${crypto.randomUUID()}`,
+      releaseId: 'channel-test',
+      profileId: null,
+      type: 'announcement_detected',
+      title: 'TTD Seva Companion Test Alert',
+      message: 'Verification test notification.',
+      channels: [channel === 'in_app' ? 'desktop' : (channel as 'email' | 'telegram')],
+      actionStatus: 'pending',
+      scheduledFor: nowIstIso(),
+      sentAt: null,
+      snoozeUntil: null,
+      dedupKey: `test-${Date.now()}`,
+      createdAt: nowIstIso(),
+    };
+
+    if (channel === 'in_app') {
+      let deliveredCount = 0;
+      for (const listener of this.listeners) {
+        try {
+          listener(sample);
+          deliveredCount += 1;
+        } catch {
+          // ignore broken listener
+        }
+      }
+      return {
+        channel: 'in_app',
+        configured: true,
+        delivered: deliveredCount > 0,
+        detail: deliveredCount > 0 ? `Delivered to ${deliveredCount} active SSE listener(s).` : 'In-app channel ready, but no active SSE browser listener connected right now.',
+      };
+    }
+
+    if (channel === 'email') {
+      const to = target || config.smtp.to;
+      if (!config.smtp.host || !to) {
+        return { channel: 'email', configured: false, delivered: false, detail: 'SMTP_HOST or ALERT_EMAIL_TO not configured.' };
+      }
+      const ok = await this.sendEmail(sample, to);
+      return { channel: 'email', configured: true, delivered: ok, detail: ok ? 'SMTP accepted message.' : 'SMTP delivery failed.' };
+    }
+
+    if (channel === 'telegram') {
+      const chatId = target || config.telegram.chatId;
+      if (!config.telegram.botToken || !chatId) {
+        return { channel: 'telegram', configured: false, delivered: false, detail: 'TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured.' };
+      }
+      const ok = await this.sendTelegram(sample, chatId);
+      return { channel: 'telegram', configured: true, delivered: ok, detail: ok ? 'Telegram API acknowledged delivery.' : 'Telegram delivery failed.' };
+    }
+
+    const phone = target || process.env.ALERT_SMS_TO?.trim();
+    if (!process.env.SMS_WEBHOOK_URL?.trim() || !phone) {
+      return { channel: 'sms', configured: false, delivered: false, detail: 'SMS_WEBHOOK_URL or ALERT_SMS_TO not configured.' };
+    }
+    const ok = await this.sendSms(sample, phone);
+    return { channel: 'sms', configured: true, delivered: ok, detail: ok ? 'SMS webhook acknowledged delivery.' : 'SMS delivery failed.' };
+  }
+
   private mapRow(r: Record<string, unknown>): NotificationItem {
     return {
       id: String(r.id),

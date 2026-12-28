@@ -180,7 +180,68 @@ export const api = {
     request<CloudBrowserSessionInfo>(`/api/browser-sessions/${sessionId}/reconnect`, {
       method: 'POST',
     }),
+
+  getApplicants: (ttdAccountId?: string) => {
+    const qs = ttdAccountId ? `?ttdAccountId=${encodeURIComponent(ttdAccountId)}` : '';
+    return request<FamilyApplicantItem[]>(`/api/applicants${qs}`);
+  },
+  saveApplicant: (payload: Record<string, unknown>) =>
+    request<FamilyApplicantItem>('/api/applicants', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getAgentTasks: () => request<AgentTaskItem[]>('/api/agent/tasks'),
+  advanceAgentTask: (taskId: string, payload: Record<string, unknown>) =>
+    request<AgentTaskItem>(`/api/agent/tasks/${taskId}/advance`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  testNotificationChannel: (channel: 'in_app' | 'email' | 'sms' | 'telegram', target?: string) =>
+    request<{ channel: string; configured: boolean; delivered: boolean; detail: string }>('/api/notifications/test', {
+      method: 'POST',
+      body: JSON.stringify({ channel, target }),
+    }),
 };
+
+export interface FamilyApplicantItem {
+  id: string;
+  ttdAccountId: string;
+  accountRole: 'primary' | 'secondary';
+  fullName: string;
+  age: number;
+  gender: 'Male' | 'Female' | 'Other';
+  idProofType: string;
+  idProofLast4: string;
+  contactPhone: string;
+  contactEmail: string;
+  isOwner: boolean;
+}
+
+export interface AgentTaskItem {
+  taskId: string;
+  serviceId: string;
+  serviceName: string;
+  cycleKey: string;
+  bookingMonth: string;
+  ttdAccountId: string;
+  ttdAccountName: string;
+  accountRole: 'primary' | 'secondary';
+  applicantNames: string[];
+  selectionPreference: string;
+  state: string;
+  browserMode: 'MANUAL_HANDOFF';
+  officialPortalUrl: string;
+  nextAction: string;
+  pendingHumanActions: string[];
+  approvalRequired: boolean;
+  approvalGranted: boolean;
+  acknowledgementRef: string | null;
+  lotteryResult: string;
+  paymentDeadline: string | null;
+  bookingReference: string | null;
+  timeline: Array<{ from: string | null; to: string; reason: string; at: string }>;
+  updatedAt: string;
+}
 
 export interface AgenticWorkflow {
   workflowId: string;

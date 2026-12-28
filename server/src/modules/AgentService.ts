@@ -12,6 +12,8 @@ import { NotificationManager } from './NotificationManager.js';
 import { ServiceCatalogueManager } from './serviceCatalogue.js';
 import { getServiceBookingRule } from './ServiceBookingRules.js';
 import { TTDAccountManager } from './TTDAccountManager.js';
+import { AgentTaskEngine } from './AgentTaskEngine.js';
+import { FamilyApplicantManager } from './FamilyApplicantManager.js';
 import { TTD_KNOWLEDGE_BASE } from './TTDKnowledgeBase.js';
 import { ttdServiceClassifier } from './TTDServiceClassifier.js';
 import { UserPreferenceManager } from './UserPreferenceManager.js';
@@ -38,6 +40,7 @@ export interface AgentResponse {
     ttdAccountId?: string;
   };
   matchedReleases?: unknown[];
+  createdTasks?: unknown[];
 }
 
 export const AGENT_TOOL_NAMES = [
@@ -344,7 +347,9 @@ export class AgentService {
     private readonly repo?: DataRepository,
     private readonly accounts?: TTDAccountManager,
     private readonly workflows?: BookingWorkflowEngine,
-    private readonly browser?: CloudBrowserAgent
+    private readonly browser?: CloudBrowserAgent,
+    private readonly taskEngine?: AgentTaskEngine,
+    private readonly applicants?: FamilyApplicantManager
   ) {}
 
   async executeToolCall(toolName: string, rawArgs: unknown, ownerId: string = 'local-dev-owner'): Promise<unknown> {
@@ -739,6 +744,73 @@ export class AgentService {
     const allReleases = this.monitor.listAnnouncements();
     const userMemory = this.memory ? await this.memory.getSummaryForAgent(ownerId) : {};
     const ttdAccounts = this.accounts ? await this.accounts.listAccounts(ownerId) : [];
+
+    // -1. Natural-language persistent task creation & execution ("Apply for April e-DIP using both accounts", "Apply for the next e-DIP cycle", "Check Srivari Seva registration", "Book Special Entry Darshan...")
+    if (
+      this.taskEngine &&
+      ttdAccounts.length > 0 &&
+      /\b(apply|book|register|e-?dip|srivari\s+seva|special\s+entry|sed|arjitha|suprabhatam|accommodation)\b/i.test(lower) &&
+      !/\b(history|which\s+account)\b/i.test(lower)
+    ) {
+      const mentionsEdip = /\be-?dip\b|electronic\s+dip/i.test(lower);
+      const classified = mentionsEdip
+        ? { serviceId: 'edip-electronic-dip', serviceName: 'e-DIP Electronic Dip' }
+        : ttdServiceClassifier.classify(q);
+
+      if (classified && (/\b(apply|book|register|monitor|check)\b/i.test(lower))) {
+        const mentionsPrimary = /primary/i.test(lower);
+        const mentionsSecondary = /secondary/i.test(lower);
+        const mentionsBoth = /both/i.test(lower) || (!mentionsPrimary && !mentionsSecondary && mentionsEdip);
+        const primaryAcc = ttdAccounts.find((a) => a.accountRole === 'primary') || ttdAccounts[0];
+        const secondaryAcc = ttdAccounts.find((a) => a.accountRole === 'secondary') || ttdAccounts[1];
+        const targetAccounts = mentionsBoth
+          ? [primaryAcc, secondaryAcc].filter(Boolean)
+          : mentionsSecondary && secondaryAcc
+            ? [secondaryAcc]
+            : primaryAcc
+              ? [primaryAcc]
+              : [];
+
+        const monthMatch = q.match(/\b(january|february|march|april|may|june|july|august|september|october|november|december)(?:\s+202[6-9])?\b/i);
+        const cycleKey = monthMatch ? monthMatch[0] : allReleases.find((r) => r.serviceId === classified.serviceId)?.bookingMonth || 'Next Eligible Cycle';
+        const allApplicants = this.applicants ? await this.applicants.listApplicants(ownerId) : [];
+
+        const createdTasks = [];
+        for (const acc of targetAccounts) {
+          const accApplicants = allApplicants.filter((ap) => ap.ttdAccountId === acc.id);
+          const { task } = await this.taskEngine.createOrGetTask({
+            ownerId,
+            serviceId: classified.serviceId,
+            serviceName: classified.serviceName,
+            cycleKey,
+            bookingMonth: cycleKey,
+            account: acc,
+            applicants: accApplicants,
+            selectionPreference: classified.serviceId === 'edip-electronic-dip' ? 'ALL_SEVAS_ALL_DATES' : 'PREFERRED_ONLY',
+          });
+          createdTasks.push(task);
+        }
+
+        const taskLines = createdTasks.map(
+          (t) =>
+            `• **${t.ttdAccountName}** (${t.accountRole.toUpperCase()}): State \`${t.state}\` • Applicants: ${t.applicantNames.length > 0 ? t.applicantNames.join(', ') : 'None saved yet'} • Pref: \`${t.selectionPreference}\` • Next: ${t.nextAction}`
+        );
+
+        return {
+          intent: mentionsEdip ? 'edip_apply_task' : 'seva_booking_task',
+          language,
+          toolsUsed: ['getTTDAccounts', 'prepareSevaBooking', 'getServiceBookingRules'],
+          citations: [{ title: 'TTD Official Booking Portal', url: 'https://ttdevasthanams.ap.gov.in/' }],
+          createdTasks,
+          reply: `Persistent ${classified.serviceName} task(s) prepared for **${cycleKey}** (Mode: \`MANUAL_HANDOFF\`):\n\n${taskLines.join('\n')}\n\nOpen the **Agent Command Centre** to launch the official TTD portal, complete login/OTP/CAPTCHA manually, approve submission, and record your acknowledgement reference.`,
+          suggestedAction: {
+            type: 'open_booking_assistant',
+            serviceId: classified.serviceId,
+            ttdAccountId: targetAccounts[0]?.id,
+          },
+        };
+      }
+    }
 
     // 0. Multi-account context queries ("primary account", "secondary account", "both accounts", "which account has a pending booking")
     if (ttdAccounts.length > 0 && /account|primary|secondary|both\s+accounts/i.test(lower)) {
