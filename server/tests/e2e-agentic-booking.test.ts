@@ -81,7 +81,7 @@ test('E2E Agentic TTD Booking: all 16 scenarios with mocked TTD portal', async (
     const accountsMgr = new TTDAccountManager(db);
     const monitor = new AnnouncementMonitor(db, sources, undefined, repo);
     const workflowEngine = new BookingWorkflowEngine(repo);
-    const browserAgent = new CloudBrowserAgent(repo);
+    const browserAgent = new CloudBrowserAgent(repo, { allowHttpInspector: true });
     const agent = new AgentService(
       monitor,
       preferences,

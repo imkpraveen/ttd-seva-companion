@@ -134,6 +134,7 @@ export class CloudBrowserAgent {
   private readonly wsEndpoints = new Map<string, string>(); // Ephemeral in-memory only; never persisted to Firestore
   private readonly provider: RemoteBrowserProvider | null;
   private readonly cdpConnector?: CdpConnector;
+  private readonly allowHttpInspector: boolean;
   readonly safetyLocks: AccountSafetyLockManager;
 
   constructor(
@@ -142,10 +143,13 @@ export class CloudBrowserAgent {
       provider?: RemoteBrowserProvider | null;
       cdpConnector?: CdpConnector;
       safetyLocks?: AccountSafetyLockManager;
+      allowHttpInspector?: boolean;
     }
   ) {
-    this.provider = options?.provider !== undefined ? options.provider : createRemoteBrowserProviderFromEnv();
+    // Zero-cost default: never initialize Browserbase or attempt remote CDP unless explicitly injected
+    this.provider = options?.provider ?? null;
     this.cdpConnector = options?.cdpConnector;
+    this.allowHttpInspector = options?.allowHttpInspector === true;
     this.safetyLocks = options?.safetyLocks ?? new AccountSafetyLockManager(repo);
   }
 
@@ -186,14 +190,16 @@ export class CloudBrowserAgent {
     }
     const id = crypto.randomUUID();
     const ts = nowIso();
-    let mode: CloudBrowserSession['mode'] = 'http-dom-inspector';
+    let mode: CloudBrowserSession['mode'] = this.allowHttpInspector ? 'http-dom-inspector' : 'manual-handoff';
     let providerName: string | null = null;
     let providerSessionId: string | null = null;
     let contextId: string | null = null;
     let liveViewAvailable = false;
-    let status: BrowserSessionStatus = 'CREATED';
-    let pauseReason: HumanPauseReason | null = null;
-    let pauseMessage: string | null = null;
+    let status: BrowserSessionStatus = this.allowHttpInspector ? 'CREATED' : 'MANUAL_HANDOFF';
+    let pauseReason: HumanPauseReason | null = this.allowHttpInspector ? null : 'USER_ACTION_REQUIRED';
+    let pauseMessage: string | null = this.allowHttpInspector
+      ? null
+      : `Manual handoff ready for ${input.accountRole}: open the official TTD portal in your Android or desktop browser. Login, OTP, CAPTCHA, submission, and payment remain manual.`;
     let lastError: string | null = null;
     let expiresAt = futureIso(SESSION_TTL_MS);
 
@@ -202,6 +208,9 @@ export class CloudBrowserAgent {
         contextId = await this.getOrCreateAccountContext(input.ownerId, input.ttdAccountId, input.accountRole);
         const remote = await this.provider.createSession({ contextId: contextId ?? undefined, keepAlive: true });
         mode = 'playwright-remote-cdp';
+        status = 'CREATED';
+        pauseReason = null;
+        pauseMessage = null;
         providerName = remote.providerName;
         providerSessionId = remote.providerSessionId;
         expiresAt = remote.expiresAt;
@@ -458,7 +467,21 @@ export class CloudBrowserAgent {
         return updated;
       }
 
-      // HTTP DOM inspection fallback when no remote CDP provider is configured (single request, zero retries)
+      if (!this.allowHttpInspector) {
+        const handoff: CloudBrowserSession = {
+          ...session,
+          mode: 'manual-handoff',
+          currentUrl: target,
+          status: 'MANUAL_HANDOFF',
+          pauseReason: 'USER_ACTION_REQUIRED',
+          pauseMessage: `Manual handoff: open ${target} directly in your Android or desktop browser.`,
+          updatedAt: nowIso(),
+        };
+        await this.persist(handoff);
+        return handoff;
+      }
+
+      // HTTP DOM inspection fallback (only when allowHttpInspector=true in local tests)
       const response = await fetch(target, {
         headers: {
           'User-Agent': 'TTD-Seva-Companion/1.0 (Personal-Assistant; +https://ttd-seva-companion.cloud.run)',

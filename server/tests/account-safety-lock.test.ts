@@ -63,7 +63,7 @@ test('TTD_ACCOUNT_SAFETY_LOCK: 403/429 zero-retry lock, restart persistence, 2-a
     const safetyLocks = new AccountSafetyLockManager(repo, (lock) => {
       lockNotifications.push(`${lock.accountRole}:${lock.trigger}`);
     });
-    const browser = new CloudBrowserAgent(repo, { safetyLocks });
+    const browser = new CloudBrowserAgent(repo, { safetyLocks, allowHttpInspector: true });
 
     // 1. HTTP 403 triggers TTD_ACCOUNT_SAFETY_LOCK on PRIMARY_ACCOUNT with ZERO retries
     const sPrimary = await browser.createSession({
@@ -97,7 +97,7 @@ test('TTD_ACCOUNT_SAFETY_LOCK: 403/429 zero-retry lock, restart persistence, 2-a
 
     // 4. Safety lock survives simulated server restart
     const restartedSafetyLocks = new AccountSafetyLockManager(repo);
-    const restartedBrowser = new CloudBrowserAgent(repo, { safetyLocks: restartedSafetyLocks });
+    const restartedBrowser = new CloudBrowserAgent(repo, { safetyLocks: restartedSafetyLocks, allowHttpInspector: true });
     await assert.rejects(
       () =>
         restartedBrowser.createSession({
@@ -152,6 +152,53 @@ test('TTD_ACCOUNT_SAFETY_LOCK: 403/429 zero-retry lock, restart persistence, 2-a
     await restartedBrowser.navigateAndInspect(sPrimaryResumed.id, `${baseUrl}/captcha`);
     const escalated = await restartedBrowser.navigateAndInspect(sPrimaryResumed.id, `${baseUrl}/captcha`);
     assert.equal(escalated.lastError, 'TTD_ACCOUNT_SAFETY_LOCK:CAPTCHA_ESCALATION');
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Zero-Cost Default: CloudBrowserAgent defaults to MANUAL_HANDOFF and sends zero HTTP requests to booking portal', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttd-zero-cost-'));
+  const dbPath = path.join(tmpDir, 'zero-cost.db');
+  const { server, baseUrl, requestCounts } = await startSafetyMockPortal();
+
+  try {
+    const db = getDatabase(dbPath);
+    const repo = new DataRepository(db);
+    const defaultAgent = new CloudBrowserAgent(repo);
+
+    const primarySession = await defaultAgent.createSession({
+      ownerId: 'owner-1',
+      workflowId: 'wf-zc-1',
+      ttdAccountId: 'acct-primary',
+      accountRole: 'PRIMARY_ACCOUNT',
+      targetUrl: `${baseUrl}/ok`,
+    });
+    const inspected = await defaultAgent.navigateAndInspect(primarySession.id);
+
+    assert.equal(primarySession.mode, 'manual-handoff');
+    assert.equal(primarySession.status, 'MANUAL_HANDOFF');
+    assert.equal(primarySession.providerName, null);
+    assert.equal(primarySession.liveViewAvailable, false);
+    assert.equal(inspected.status, 'MANUAL_HANDOFF');
+    assert.equal(requestCounts['/ok'] ?? 0, 0, 'Production default must NEVER send HTTP requests to TTD booking portal');
+
+    const secondarySession = await defaultAgent.createSession({
+      ownerId: 'owner-1',
+      workflowId: 'wf-zc-2',
+      ttdAccountId: 'acct-secondary',
+      accountRole: 'SECONDARY_ACCOUNT',
+      targetUrl: `${baseUrl}/ok`,
+    });
+    assert.equal(secondarySession.accountRole, 'SECONDARY_ACCOUNT');
+    assert.equal(secondarySession.mode, 'manual-handoff');
+
+    // Persists across simulated restart
+    const restarted = new CloudBrowserAgent(repo);
+    const recovered = await restarted.getSession(primarySession.id);
+    assert.equal(recovered?.status, 'MANUAL_HANDOFF');
+    assert.equal(recovered?.ttdAccountId, 'acct-primary');
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -52,12 +52,13 @@ All of the following work **100% on existing free-tier infrastructure**:
 
 ---
 
-## 5. Disabling / Removing Browserbase Dependencies (Zero-Impact Plan)
+## 5. Browserbase Dependency Disabled (Option 1 Implemented)
 
-- **Current State (Safe Without Deletion):** `CloudBrowserAgent` only activates `BrowserbaseRemoteBrowserProvider` when `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID` are set. When unset, it **already** operates with zero external browser provider calls and falls back cleanly to `manual-handoff`.
-- **Optional Next Cleanup (Once Approved):**
-  1. Set `CloudBrowserAgent` default mode to `manual-handoff` when no local/free browser is configured, skipping `fetch()` probing of `ttdevasthanams.ap.gov.in` from Cloud Run datacenter IPs altogether.
-  2. Keep `RemoteBrowserProvider.ts` behind an optional flag (or remove it cleanly) without touching `BookingWorkflowEngine`, `AccountSafetyLockManager`, `TTDAccountManager`, or any Firestore data.
+- **Implemented Default (`CloudBrowserAgent.ts`):** `new CloudBrowserAgent(repo)` now sets `provider = null` and `allowHttpInspector = false` by default:
+  1. `MANUAL_HANDOFF` (`mode: 'manual-handoff'`, `status: 'MANUAL_HANDOFF'`) is the default production browser mode.
+  2. Browserbase is **never initialized**, `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID` are **not required**, and no remote CDP connections are attempted.
+  3. Cloud Run makes **zero** HTTP/DOM probing requests to `ttdevasthanams.ap.gov.in` (verified by `Zero-Cost Default` test in `server/tests/account-safety-lock.test.ts`).
+  4. Announcement monitoring (`AnnouncementMonitor.ts`) remains strictly separate, reading only public announcement pages every 45 minutes and aborting immediately on HTTP 403/429 without retries.
 
 ---
 

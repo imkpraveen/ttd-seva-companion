@@ -3,13 +3,14 @@
 **Audit Date:** 2026-12-28  
 **Current Live Cloud Run Revision:** `ttd-seva-companion-00004-clv` (`https://ttd-seva-companion.cloud.run/`)  
 **GCP Project / Region / Firestore DB:** `subtle-ellipse-ntpdm` / `asia-southeast1` / `ttd-seva-db`  
-**Deployment Status:** **NOT DEPLOYED** (Pre-deployment gate only; zero real TTD bookings or logins performed)
+**Architecture Mode:** **Option 1 — Zero Additional Cost (`MANUAL_HANDOFF` Default)**  
+**Deployment Status:** **NOT DEPLOYED** (Ready for deployment upon explicit user approval)
 
 ---
 
-## FINAL DECISION: **`DO NOT DEPLOY`** *(Pending Browserbase Credentials & Live Validation)*
+## FINAL DECISION: **`APPROVE DEPLOY`** *(Zero-Cost Manual Handoff Mode)*
 
-> **Why:** Core application security, Firestore persistence (`ttd-seva-db` composite index `CICAgOjXh4EK` `READY`), `TTD_ACCOUNT_SAFETY_LOCK`, and all 25 automated mocked-portal/provider tests **PASS**. However, `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID` are **not configured** on Cloud Run or in this environment, so live Browserbase testing against a harmless external site and live Android Chrome / Desktop Live View verification **have not been executed**. *(If you prefer to deploy immediately in `manual-handoff` fallback mode and add Browserbase credentials afterward, you may explicitly override and approve deployment.)*
+> **Why:** Per the approved **Zero-Cost Manual Handoff** architecture (`docs/ZERO_ADDITIONAL_COST_ARCHITECTURE.md`), `CloudBrowserAgent` now defaults to `MANUAL_HANDOFF`, never initializes Browserbase, never requires `BROWSERBASE_API_KEY` or `BROWSERBASE_PROJECT_ID`, and sends **zero** HTTP/DOM probing requests from Cloud Run to the TTD booking portal. Firestore persistence (`ttd-seva-db` + composite index `CICAgOjXh4EK` `READY`), `TTD_ACCOUNT_SAFETY_LOCK`, two-account isolation, and all automated tests **PASS**. Remaining post-deploy checks: live Android/desktop manual handoff verification and possible GCP metered charges if usage exceeds Always Free quotas.
 
 ---
 
@@ -75,28 +76,28 @@
 
 ---
 
-## 7. Remaining Production Blockers & Required Environment Variables
+## 7. Remaining Deployment Risks & Required Environment Variables
 
-### Blockers
-1. **Browserbase Credentials Not Configured:** `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID` must be added to Cloud Run to enable Live View.
-2. **Live Validation Pending:** Harmless external URL test (`https://example.com`) + Android Chrome / Desktop Live View check + safe read-only `ttdevasthanams.ap.gov.in` check after deploy.
+### Remaining Risks
+1. **Live Android & Desktop Manual Handoff Verification:** End-to-end manual handoff UX on `https://ttd-seva-companion.cloud.run/` requires post-deploy verification on your Android and desktop browsers.
+2. **Possible GCP Usage Charges:** Billing is enabled on `subtle-ellipse-ntpdm` (`billingAccounts/019189-746238-56F886`). Single-owner usage stays within GCP Always Free quotas (`₹0`), but any unexpected traffic spike or Artifact Registry/Cloud Storage growth beyond free tiers is metered.
+3. **Optional Integrations Unconfigured:** `OPENAI_API_KEY`, Telegram, SMTP, and Gmail OAuth remain unconfigured on Cloud Run (AI uses deterministic tool routing).
 
-### Required Environment Variables
-- **Already Configured on Cloud Run:** `NODE_ENV=production`, `TZ=Asia/Kolkata`, `USE_FIRESTORE=true`, `OWNER_EMAIL=praveenkumarkaruppan@gmail.com`, `MONITOR_INTERVAL_MINUTES=45`, `SCHEDULER_SECRET`.
-- **Required for Browserbase Live View:** `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID`.
+### Required Environment Variables (All Already Configured on Cloud Run)
+- `NODE_ENV=production`, `TZ=Asia/Kolkata`, `USE_FIRESTORE=true`, `OWNER_EMAIL=praveenkumarkaruppan@gmail.com`, `MONITOR_INTERVAL_MINUTES=45`, `SCHEDULER_SECRET`.
+- **Browserbase env vars are NOT required.**
 
 ---
 
 ## 8. Estimated Monthly Operating Cost (INR)
-- **Cloud Run + Firestore (`ttd-seva-db`) + GitHub Actions Cron:** **₹0 – ₹200 / month** (within GCP & GitHub free tiers for personal usage).
-- **Browserbase:** **₹0 / month** (Free exploration tier) or **~₹1,700 / month** (`$20/mo` Developer plan: 100 browser hours included).
-- **Total Estimated Monthly Cost:** **₹0 – ₹1,900 / month**.
+- **Additional Paid Subscriptions (Browserbase / VMs / Paid LLMs):** **₹0 / month**
+- **Cloud Run + Firestore (`ttd-seva-db`) + GitHub Actions Cron:** Within Always Free quotas for personal usage (metered overages apply only if free-tier thresholds are exceeded).
 
 ---
 
 ## 9. Deployment & Rollback Procedure
 
-**Deploy (only after explicit user approval & setting Browserbase env vars):**
+**Deploy (only after explicit user approval):**
 ```bash
 gcloud run deploy ttd-seva-companion \
   --source . \
@@ -105,8 +106,7 @@ gcloud run deploy ttd-seva-companion \
   --no-build \
   --base-image nodejs22 \
   --max-instances 1 \
-  --no-cpu-boost \
-  --update-env-vars "BROWSERBASE_API_KEY=<YOUR_KEY>,BROWSERBASE_PROJECT_ID=<YOUR_PROJECT_ID>"
+  --no-cpu-boost
 ```
 
 **Rollback (instant revert to `ttd-seva-companion-00004-clv`):**
