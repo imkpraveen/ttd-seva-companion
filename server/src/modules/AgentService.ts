@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { z } from 'zod';
 import { config } from '../config/env.js';
 import { DataRepository } from '../db/repository.js';
 import { nowIstIso } from '../utils/timezone.js';
@@ -40,15 +41,115 @@ export const AGENT_TOOL_NAMES = [
   'getTTDServices',
   'getReleaseCalendar',
   'getLatestAnnouncements',
-  'monitorSevaRelease',
+  'getTTDAccount',
   'getBookingHistory',
   'prepareBooking',
   'validateBookingPreparation',
+  'createReleaseMonitor',
   'createReminder',
-  'cancelReminder',
-  'getTTDKnowledge',
-  'getAgentHealth',
+  'verifyBookingConfirmation',
 ] as const;
+
+export const OPENAI_TOOL_DEFINITIONS = [
+  {
+    type: 'function',
+    function: {
+      name: 'getTTDServices',
+      description: 'List supported TTD Darshan, Arjitha Seva, Voluntary Seva, Accommodation, and e-DIP services.',
+      parameters: { type: 'object', properties: { category: { type: 'string' } }, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'getReleaseCalendar',
+      description: 'Get upcoming TTD release dates and confirmation statuses.',
+      parameters: { type: 'object', properties: { serviceId: { type: 'string' }, month: { type: 'string' } }, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'getLatestAnnouncements',
+      description: 'Get latest parsed TTD announcements from official sources.',
+      parameters: { type: 'object', properties: { limit: { type: 'number' } }, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'getTTDAccount',
+      description: 'Retrieve configured personal TTD accounts (primary/secondary) without sensitive credentials.',
+      parameters: { type: 'object', properties: { role: { type: 'string', enum: ['primary', 'secondary', 'all'] } }, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'getBookingHistory',
+      description: 'Retrieve booking history optionally filtered by ttdAccountId or status.',
+      parameters: { type: 'object', properties: { ttdAccountId: { type: 'string' }, status: { type: 'string' } }, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'prepareBooking',
+      description: 'Prepare a guided booking brief for a specific service and TTD account.',
+      parameters: {
+        type: 'object',
+        properties: {
+          serviceId: { type: 'string' },
+          ttdAccountId: { type: 'string' },
+          preferredDate: { type: 'string' },
+        },
+        required: ['serviceId'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'validateBookingPreparation',
+      description: 'Validate pilgrim count, date format, and TTD rule eligibility before opening portal.',
+      parameters: {
+        type: 'object',
+        properties: {
+          serviceId: { type: 'string' },
+          preferredDate: { type: 'string' },
+          pilgrimCount: { type: 'number' },
+        },
+        required: ['serviceId', 'pilgrimCount'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'createReleaseMonitor',
+      description: 'Enable monitoring for a specific TTD service.',
+      parameters: { type: 'object', properties: { serviceId: { type: 'string' } }, required: ['serviceId'], additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'createReminder',
+      description: 'Schedule 1-day and 30-min reminders for a confirmed/tentative release.',
+      parameters: { type: 'object', properties: { releaseId: { type: 'string' } }, required: ['releaseId'], additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'verifyBookingConfirmation',
+      description: 'Check whether a booking record has a verified confirmation reference and paid status.',
+      parameters: { type: 'object', properties: { bookingId: { type: 'string' } }, required: ['bookingId'], additionalProperties: false },
+    },
+  },
+];
 
 export class AgentService {
   constructor(
@@ -61,6 +162,61 @@ export class AgentService {
     private readonly repo?: DataRepository,
     private readonly accounts?: TTDAccountManager
   ) {}
+
+  async executeToolCall(toolName: string, rawArgs: unknown, ownerId: string = 'local-dev-owner'): Promise<unknown> {
+    switch (toolName) {
+      case 'getTTDServices': {
+        const args = z.object({ category: z.string().optional() }).parse(rawArgs || {});
+        const list = this.services?.listServices() || [];
+        return args.category ? list.filter((s) => s.category === args.category) : list;
+      }
+      case 'getReleaseCalendar':
+      case 'getLatestAnnouncements': {
+        const args = z.object({ serviceId: z.string().optional(), limit: z.number().int().min(1).max(20).optional() }).parse(rawArgs || {});
+        const all = this.monitor.listAnnouncements();
+        const filtered = args.serviceId ? all.filter((r) => r.serviceId === args.serviceId) : all;
+        return filtered.slice(0, args.limit || 10);
+      }
+      case 'getTTDAccount': {
+        const args = z.object({ role: z.enum(['primary', 'secondary', 'all']).optional() }).parse(rawArgs || {});
+        const list = this.accounts ? await this.accounts.listAccounts(ownerId) : [];
+        return args.role && args.role !== 'all' ? list.filter((a) => a.accountRole === args.role) : list;
+      }
+      case 'getBookingHistory': {
+        const args = z.object({ ttdAccountId: z.string().optional(), status: z.string().optional() }).parse(rawArgs || {});
+        return this.history.listBookings(args.status, args.ttdAccountId);
+      }
+      case 'validateBookingPreparation': {
+        const args = z
+          .object({
+            serviceId: z.string().min(1),
+            preferredDate: z.string().optional(),
+            pilgrimCount: z.number().int().min(1).max(10),
+          })
+          .parse(rawArgs);
+        const dateValid = !args.preferredDate || /^\d{4}-\d{2}-\d{2}$/.test(args.preferredDate);
+        return { valid: dateValid, serviceId: args.serviceId, pilgrimCount: args.pilgrimCount };
+      }
+      case 'createReleaseMonitor': {
+        const args = z.object({ serviceId: z.string().min(1) }).parse(rawArgs);
+        return this.services?.toggleService(args.serviceId, true) || { enabled: true };
+      }
+      case 'createReminder': {
+        const args = z.object({ releaseId: z.string().min(1) }).parse(rawArgs);
+        const rel = this.monitor.getAnnouncementById(args.releaseId);
+        if (!rel) throw new Error('Release not found');
+        return this.notifications.scheduleRemindersForRelease(rel, this.preferences.getDefaultProfile());
+      }
+      case 'verifyBookingConfirmation': {
+        const args = z.object({ bookingId: z.string().min(1) }).parse(rawArgs);
+        const rec = this.history.getBookingById(args.bookingId);
+        if (!rec) throw new Error('Booking not found');
+        return { confirmed: rec.status === 'confirmed' && rec.paymentStatus === 'paid', status: rec.status, paymentStatus: rec.paymentStatus };
+      }
+      default:
+        throw new Error(`Unsupported or unauthorized tool: ${toolName}`);
+    }
+  }
 
   detectLanguage(text: string): 'en' | 'te' | 'ta' {
     if (/[\u0C00-\u0C7F]/.test(text)) return 'te';

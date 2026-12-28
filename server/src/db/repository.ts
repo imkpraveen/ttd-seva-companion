@@ -250,4 +250,162 @@ export class DataRepository {
     }
     return next;
   }
+
+  // --- TTD Accounts (Firestore-first in production) ---
+  async listTTDAccountsFromFirestore(ownerId: string): Promise<Array<Record<string, unknown>> | null> {
+    const fs = this.getFirestore();
+    if (!fs) return null;
+    try {
+      const snap = await fs.collection('ttdAccounts').where('ownerId', '==', ownerId).get();
+      return snap.docs.map((d) => d.data() as Record<string, unknown>);
+    } catch (err) {
+      logger.warn('Firestore listTTDAccounts fallback', { error: String(err) });
+      return null;
+    }
+  }
+
+  // --- Booking Records (Firestore-first in production) ---
+  async saveBookingRecordFirestore(record: Record<string, unknown> & { id: string }): Promise<void> {
+    const fs = this.getFirestore();
+    if (fs) {
+      await fs.collection('bookingRecords').doc(record.id).set(record, { merge: true }).catch((err) => {
+        logger.warn('Firestore saveBookingRecord error', { error: String(err) });
+      });
+    }
+  }
+
+  async listBookingRecordsFirestore(statusFilter?: string, ttdAccountId?: string): Promise<Array<Record<string, unknown>> | null> {
+    const fs = this.getFirestore();
+    if (!fs) return null;
+    try {
+      let ref: FirebaseFirestore.Query = fs.collection('bookingRecords');
+      if (ttdAccountId && ttdAccountId !== 'all') {
+        ref = ref.where('ttdAccountId', '==', ttdAccountId);
+      }
+      const snap = await ref.limit(100).get();
+      let docs = snap.docs.map((d) => d.data() as Record<string, unknown>);
+      if (statusFilter && statusFilter !== 'all') {
+        docs = docs.filter((d) => d.status === statusFilter);
+      }
+      return docs.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    } catch (err) {
+      logger.warn('Firestore listBookingRecords fallback', { error: String(err) });
+      return null;
+    }
+  }
+
+  // --- Announcements (Firestore-first in production) ---
+  async saveAnnouncementFirestore(announcement: Record<string, unknown> & { id: string }): Promise<void> {
+    const fs = this.getFirestore();
+    if (fs) {
+      await fs.collection('announcements').doc(announcement.id).set(announcement, { merge: true }).catch(() => undefined);
+    }
+  }
+
+  async listAnnouncementsFirestore(): Promise<Array<Record<string, unknown>> | null> {
+    const fs = this.getFirestore();
+    if (!fs) return null;
+    try {
+      const snap = await fs.collection('announcements').limit(100).get();
+      return snap.docs.map((d) => d.data() as Record<string, unknown>);
+    } catch {
+      return null;
+    }
+  }
+
+  // --- Monitor Execution History ---
+  async recordMonitorRun(run: {
+    id: string;
+    workerId: string;
+    status: string;
+    checkedSources: number;
+    newCount: number;
+    changedCount: number;
+    durationMs: number;
+    errorMessage?: string | null;
+    executedAt: string;
+  }): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO monitor_runs (id, worker_id, status, checked_sources, new_count, changed_count, duration_ms, error_message, executed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        run.id,
+        run.workerId,
+        run.status,
+        run.checkedSources,
+        run.newCount,
+        run.changedCount,
+        run.durationMs,
+        run.errorMessage || null,
+        run.executedAt
+      );
+    const fs = this.getFirestore();
+    if (fs) {
+      await fs.collection('monitorRuns').doc(run.id).set(run).catch(() => undefined);
+    }
+  }
+
+  async listMonitorRuns(limit: number = 20): Promise<Array<Record<string, unknown>>> {
+    const fs = this.getFirestore();
+    if (fs) {
+      try {
+        const snap = await fs.collection('monitorRuns').orderBy('executedAt', 'desc').limit(limit).get();
+        return snap.docs.map((d) => d.data() as Record<string, unknown>);
+      } catch {
+        // fallback
+      }
+    }
+    return this.db.prepare(`SELECT * FROM monitor_runs ORDER BY executed_at DESC LIMIT ?`).all(limit) as Array<Record<string, unknown>>;
+  }
+
+  // --- Notification Delivery History ---
+  async recordNotificationAttempt(entry: {
+    id: string;
+    notificationId: string;
+    ttdAccountId?: string | null;
+    channel: string;
+    priority: string;
+    deliveryStatus: 'sent' | 'failed';
+    attempt: number;
+    providerAck?: string | null;
+    errorMessage?: string | null;
+    recordedAt: string;
+  }): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO notification_history (id, notification_id, ttd_account_id, channel, priority, delivery_status, attempt, provider_ack, error_message, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        entry.id,
+        entry.notificationId,
+        entry.ttdAccountId || null,
+        entry.channel,
+        entry.priority,
+        entry.deliveryStatus,
+        entry.attempt,
+        entry.providerAck || null,
+        entry.errorMessage || null,
+        entry.recordedAt
+      );
+    const fs = this.getFirestore();
+    if (fs) {
+      await fs.collection('notificationHistory').doc(entry.id).set(entry).catch(() => undefined);
+    }
+  }
+
+  async listNotificationHistory(limit: number = 30): Promise<Array<Record<string, unknown>>> {
+    const fs = this.getFirestore();
+    if (fs) {
+      try {
+        const snap = await fs.collection('notificationHistory').orderBy('recordedAt', 'desc').limit(limit).get();
+        return snap.docs.map((d) => d.data() as Record<string, unknown>);
+      } catch {
+        // fallback
+      }
+    }
+    return this.db.prepare(`SELECT * FROM notification_history ORDER BY recorded_at DESC LIMIT ?`).all(limit) as Array<Record<string, unknown>>;
+  }
 }

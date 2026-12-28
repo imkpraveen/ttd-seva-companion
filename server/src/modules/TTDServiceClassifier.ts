@@ -121,6 +121,24 @@ const SERVICE_RULES: ServiceRule[] = [
     keywords: [/sahasra\s*deepalankara/i, /సహస్ర\s*దీపాలంకార/],
   },
   {
+    serviceId: 'divya-darshan',
+    serviceName: 'Divya Darshan',
+    category: 'darshan',
+    keywords: [/divya\s*darshan/i, /దివ్య\s*దర్శనం/],
+  },
+  {
+    serviceId: 'sarva-darshan',
+    serviceName: 'Sarva Darshan',
+    category: 'darshan',
+    keywords: [/\bsarva\s*darshan\b/i, /\bdharma\s*darshan\b/i, /సర్వదర్శనం/],
+  },
+  {
+    serviceId: 'visesha-pooja',
+    serviceName: 'Visesha Pooja',
+    category: 'arjitha_seva',
+    keywords: [/visesha\s*pooja/i, /vishesha\s*puja/i, /విశేష\s*పూజ/],
+  },
+  {
     serviceId: 'virtual-sevas',
     serviceName: 'Virtual Sevas',
     category: 'arjitha_seva',

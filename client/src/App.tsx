@@ -249,6 +249,7 @@ export default function App() {
   };
 
   const handleLaunchAssistant = async (params: {
+    ttdAccountId?: string;
     serviceId: string;
     serviceName: string;
     releaseId?: string;
@@ -679,6 +680,7 @@ export default function App() {
             {activeTab === 3 && (
               <BookingPreparationView
                 services={services}
+                accounts={ttdAccounts}
                 defaultProfile={profiles[0] || null}
                 onStartGuidedBooking={handleLaunchAssistant}
               />

@@ -1,0 +1,27 @@
+name: TTD Seva Companion — Scheduled Release Monitor
+
+on:
+  schedule:
+    # Polite 45-minute interval (Asia/Kolkata monitoring handled server-side)
+    - cron: '*/45 * * * *'
+  workflow_dispatch:
+
+jobs:
+  trigger-monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Cloud Run Monitor Job
+        env:
+          SCHEDULER_SECRET: ${{ secrets.SCHEDULER_SECRET }}
+        run: |
+          if [ -z "$SCHEDULER_SECRET" ]; then
+            echo "SCHEDULER_SECRET secret is not set in GitHub Actions."
+            exit 1
+          fi
+          HTTP_CODE=$(curl -sS -o response.json -w "%{http_code}" \
+            -X POST "https://ttd-seva-companion.cloud.run/api/internal/monitor/run" \
+            -H "Content-Type: application/json" \
+            -H "X-Scheduler-Secret: ${SCHEDULER_SECRET}")
+          cat response.json
+          echo "HTTP_CODE=$HTTP_CODE"
+          test "$HTTP_CODE" -eq 200 -o "$HTTP_CODE" -eq 202

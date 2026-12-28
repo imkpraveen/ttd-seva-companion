@@ -225,5 +225,30 @@ export function initializeSchema(db: DatabaseSync): void {
       granted INTEGER NOT NULL,
       recorded_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS monitor_runs (
+      id TEXT PRIMARY KEY,
+      worker_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      checked_sources INTEGER NOT NULL,
+      new_count INTEGER NOT NULL,
+      changed_count INTEGER NOT NULL,
+      duration_ms INTEGER NOT NULL,
+      error_message TEXT,
+      executed_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notification_history (
+      id TEXT PRIMARY KEY,
+      notification_id TEXT NOT NULL,
+      ttd_account_id TEXT,
+      channel TEXT NOT NULL,
+      priority TEXT NOT NULL,
+      delivery_status TEXT NOT NULL,
+      attempt INTEGER NOT NULL,
+      provider_ack TEXT,
+      error_message TEXT,
+      recorded_at TEXT NOT NULL
+    );
   `);
 }

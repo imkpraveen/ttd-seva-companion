@@ -14,11 +14,14 @@ import {
   Typography,
 } from '@mui/material';
 import { BookingProfile, TTDServiceItem } from '../types/domain';
+import { TTDAccountItem } from './TTDAccountsView';
 
 interface Props {
   services: TTDServiceItem[];
+  accounts: TTDAccountItem[];
   defaultProfile?: BookingProfile | null;
   onStartGuidedBooking: (params: {
+    ttdAccountId?: string;
     serviceId: string;
     serviceName: string;
     officialUrl: string;
@@ -29,9 +32,11 @@ interface Props {
 
 export const BookingPreparationView: React.FC<Props> = ({
   services,
+  accounts,
   defaultProfile,
   onStartGuidedBooking,
 }) => {
+  const [selectedAccountId, setSelectedAccountId] = useState(accounts[0]?.id || '');
   const [serviceId, setServiceId] = useState('sed-300');
   const [preferredDate, setPreferredDate] = useState(defaultProfile?.preferredDates?.[0] || '2027-02-15');
   const [pilgrimCount, setPilgrimCount] = useState(defaultProfile?.pilgrimCount ?? 2);
@@ -39,8 +44,13 @@ export const BookingPreparationView: React.FC<Props> = ({
   const [error, setError] = useState<string | null>(null);
 
   const selectedService = services.find((s) => s.id === serviceId) || services[0];
+  const selectedAccount = accounts.find((a) => a.id === selectedAccountId) || accounts[0];
 
   const handlePrepare = () => {
+    if (accounts.length > 1 && !selectedAccountId) {
+      setError('Please select which personal TTD account (Primary or Secondary) to prepare for.');
+      return;
+    }
     if (!preferredDate || !/^\d{4}-\d{2}-\d{2}$/.test(preferredDate)) {
       setError('Please enter a valid preferred date in YYYY-MM-DD format.');
       return;
@@ -55,6 +65,7 @@ export const BookingPreparationView: React.FC<Props> = ({
     }
     setError(null);
     onStartGuidedBooking({
+      ttdAccountId: selectedAccount?.id || undefined,
       serviceId: selectedService?.id || serviceId,
       serviceName: selectedService?.name || 'TTD Service',
       officialUrl: selectedService?.officialUrl || 'https://ttdevasthanams.ap.gov.in/',
@@ -83,6 +94,26 @@ export const BookingPreparationView: React.FC<Props> = ({
             )}
 
             <Stack spacing={2}>
+              {accounts.length > 0 && (
+                <TextField
+                  select
+                  label="Select Personal TTD Account"
+                  size="small"
+                  value={selectedAccountId}
+                  onChange={(e) => {
+                    const acc = accounts.find((a) => a.id === e.target.value);
+                    setSelectedAccountId(e.target.value);
+                    if (acc) setPilgrimCount(acc.pilgrimCount);
+                  }}
+                >
+                  {accounts.map((acc) => (
+                    <MenuItem key={acc.id} value={acc.id}>
+                      {acc.friendlyName} ({acc.accountRole.toUpperCase()} • {acc.gmailAddress} • {acc.maskedMobile})
+                    </MenuItem>
+                  ))}
+                </TextField>
+              )}
+
               <TextField
                 select
                 label="Select TTD Service"
@@ -137,6 +168,9 @@ export const BookingPreparationView: React.FC<Props> = ({
             </Typography>
             <Stack spacing={1.5}>
               <Typography variant="body2">
+                <strong>TTD Account:</strong> {selectedAccount ? `${selectedAccount.friendlyName} (${selectedAccount.maskedMobile})` : 'Default'}
+              </Typography>
+              <Typography variant="body2">
                 <strong>Service:</strong> {selectedService?.name || serviceId}
               </Typography>
               <Typography variant="body2">
@@ -151,7 +185,7 @@ export const BookingPreparationView: React.FC<Props> = ({
               <Stack direction="row" spacing={1} alignItems="center" sx={{ pt: 1 }}>
                 <CheckCircle color="success" fontSize="small" />
                 <Typography variant="caption" color="text.secondary">
-                  Ready to launch official TTD portal
+                  Independent per-account state machine ready
                 </Typography>
               </Stack>
             </Stack>

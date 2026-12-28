@@ -1,10 +1,24 @@
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { DataRepository } from '../db/repository.js';
 import { BookingRecord, BookingStatus, PaymentStatus } from '../types/domain.js';
 import { nowIstIso } from '../utils/timezone.js';
 
 export class BookingHistoryManager {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly repo?: DataRepository
+  ) {}
+
+  async listBookingsAsync(statusFilter?: string, ttdAccountId?: string): Promise<BookingRecord[]> {
+    if (this.repo) {
+      const fsDocs = await this.repo.listBookingRecordsFirestore(statusFilter, ttdAccountId);
+      if (fsDocs && fsDocs.length > 0) {
+        return fsDocs as unknown as BookingRecord[];
+      }
+    }
+    return this.listBookings(statusFilter, ttdAccountId);
+  }
 
   listBookings(statusFilter?: string, ttdAccountId?: string): BookingRecord[] {
     let sql = `SELECT * FROM booking_records WHERE 1=1`;
@@ -76,7 +90,9 @@ export class BookingHistoryManager {
         now,
         now
       );
-    return this.getBookingById(id)!;
+    const created = this.getBookingById(id)!;
+    this.repo?.saveBookingRecordFirestore(created as unknown as Record<string, unknown> & { id: string }).catch(() => undefined);
+    return created;
   }
 
   updateConfirmation(
@@ -117,7 +133,11 @@ export class BookingHistoryManager {
         id
       );
 
-    return this.getBookingById(id);
+    const updated = this.getBookingById(id);
+    if (updated) {
+      this.repo?.saveBookingRecordFirestore(updated as unknown as Record<string, unknown> & { id: string }).catch(() => undefined);
+    }
+    return updated;
   }
 
   private mapRow(r: Record<string, unknown>): BookingRecord {

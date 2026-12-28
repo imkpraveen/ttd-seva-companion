@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import nodemailer from 'nodemailer';
 import { config } from '../config/env.js';
+import { DataRepository } from '../db/repository.js';
 import {
   BookingProfile,
   NotificationActionStatus,
@@ -36,7 +37,10 @@ export type DesktopEventListener = (notification: NotificationItem) => void;
 export class NotificationManager {
   private listeners = new Set<DesktopEventListener>();
 
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly repo?: DataRepository
+  ) {}
 
   subscribe(listener: DesktopEventListener): () => void {
     this.listeners.add(listener);
@@ -258,68 +262,145 @@ export class NotificationManager {
     );
   }
 
-  private async dispatch(item: NotificationItem, profile?: BookingProfile | null): Promise<void> {
-    const sentAt = nowIstIso();
-    this.db.prepare(`UPDATE notifications SET sent_at = ? WHERE id = ?`).run(sentAt, item.id);
-    item.sentAt = sentAt;
+  private async dispatch(item: NotificationItem, profile?: BookingProfile | null): Promise<boolean> {
+    const priority = getNotificationPriority(item.type);
+    let anyAck = false;
 
-    if (item.channels.includes('desktop')) {
+    if (item.channels.includes('desktop') && this.listeners.size > 0) {
+      let delivered = 0;
       for (const listener of this.listeners) {
         try {
           listener(item);
+          delivered += 1;
         } catch {
           // Ignore broken SSE client
         }
       }
+      if (delivered > 0) {
+        anyAck = true;
+        await this.repo?.recordNotificationAttempt({
+          id: crypto.randomUUID(),
+          notificationId: item.id,
+          channel: 'desktop',
+          priority,
+          deliveryStatus: 'sent',
+          attempt: 1,
+          providerAck: `sse_clients:${delivered}`,
+          recordedAt: nowIstIso(),
+        });
+      }
     }
 
     if (item.channels.includes('email')) {
-      await this.sendEmail(item, profile?.contactEmail || config.smtp.to);
+      const ack = await this.sendEmail(item, profile?.contactEmail || config.smtp.to);
+      if (ack) anyAck = true;
     }
 
     if (item.channels.includes('telegram')) {
-      await this.sendTelegram(item, profile?.telegramChatId || config.telegram.chatId);
+      const ack = await this.sendTelegram(item, profile?.telegramChatId || config.telegram.chatId);
+      if (ack) anyAck = true;
     }
+
+    if (anyAck) {
+      const sentAt = nowIstIso();
+      this.db.prepare(`UPDATE notifications SET sent_at = ? WHERE id = ?`).run(sentAt, item.id);
+      item.sentAt = sentAt;
+    }
+    return anyAck;
   }
 
-  private async sendEmail(item: NotificationItem, to?: string): Promise<void> {
-    if (!config.smtp.host || !to) return;
-    try {
-      const transporter = nodemailer.createTransport({
-        host: config.smtp.host,
-        port: config.smtp.port,
-        secure: config.smtp.secure,
-        auth: config.smtp.user ? { user: config.smtp.user, pass: config.smtp.pass } : undefined,
-      });
-      await transporter.sendMail({
-        from: config.smtp.from,
-        to,
-        subject: item.title,
-        text: item.message,
-      });
-      logger.info(`Sent email notification for ${item.type}`);
-    } catch (err) {
-      logger.warn('Email notification failed', { error: err instanceof Error ? err.message : String(err) });
+  private async sendEmail(item: NotificationItem, to?: string): Promise<boolean> {
+    if (!config.smtp.host || !to) return false;
+    const priority = getNotificationPriority(item.type);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const transporter = nodemailer.createTransport({
+          host: config.smtp.host,
+          port: config.smtp.port,
+          secure: config.smtp.secure,
+          auth: config.smtp.user ? { user: config.smtp.user, pass: config.smtp.pass } : undefined,
+        });
+        const info = await transporter.sendMail({
+          from: config.smtp.from,
+          to,
+          subject: item.title,
+          text: item.message,
+        });
+        const ack = Array.isArray(info.accepted) && info.accepted.length > 0;
+        await this.repo?.recordNotificationAttempt({
+          id: crypto.randomUUID(),
+          notificationId: item.id,
+          channel: 'email',
+          priority,
+          deliveryStatus: ack ? 'sent' : 'failed',
+          attempt,
+          providerAck: info.messageId || null,
+          recordedAt: nowIstIso(),
+        });
+        if (ack) return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.repo?.recordNotificationAttempt({
+          id: crypto.randomUUID(),
+          notificationId: item.id,
+          channel: 'email',
+          priority,
+          deliveryStatus: 'failed',
+          attempt,
+          errorMessage: msg,
+          recordedAt: nowIstIso(),
+        });
+        logger.warn('Email notification attempt failed', { attempt, error: msg });
+      }
     }
+    return false;
   }
 
-  private async sendTelegram(item: NotificationItem, chatId?: string): Promise<void> {
-    if (!config.telegram.botToken || !chatId) return;
-    try {
-      const url = `https://api.telegram.org/bot${config.telegram.botToken}/sendMessage`;
-      await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: `*${item.title}*\n\n${item.message}`,
-          parse_mode: 'Markdown',
-        }),
-      });
-      logger.info(`Sent Telegram notification for ${item.type}`);
-    } catch (err) {
-      logger.warn('Telegram notification failed', { error: err instanceof Error ? err.message : String(err) });
+  private async sendTelegram(item: NotificationItem, chatId?: string): Promise<boolean> {
+    if (!config.telegram.botToken || !chatId) return false;
+    const priority = getNotificationPriority(item.type);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const url = `https://api.telegram.org/bot${config.telegram.botToken}/sendMessage`;
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: `*${item.title}*\n\n${item.message}`,
+            parse_mode: 'Markdown',
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; result?: { message_id?: number } };
+        const ack = Boolean(resp.ok && data.ok);
+        await this.repo?.recordNotificationAttempt({
+          id: crypto.randomUUID(),
+          notificationId: item.id,
+          channel: 'telegram',
+          priority,
+          deliveryStatus: ack ? 'sent' : 'failed',
+          attempt,
+          providerAck: data.result?.message_id ? `tg_msg:${data.result.message_id}` : null,
+          errorMessage: ack ? null : `HTTP ${resp.status}`,
+          recordedAt: nowIstIso(),
+        });
+        if (ack) return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.repo?.recordNotificationAttempt({
+          id: crypto.randomUUID(),
+          notificationId: item.id,
+          channel: 'telegram',
+          priority,
+          deliveryStatus: 'failed',
+          attempt,
+          errorMessage: msg,
+          recordedAt: nowIstIso(),
+        });
+        logger.warn('Telegram notification attempt failed', { attempt, error: msg });
+      }
     }
+    return false;
   }
 
   private mapRow(r: Record<string, unknown>): NotificationItem {

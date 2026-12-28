@@ -59,6 +59,17 @@ export class TTDAccountManager {
   }
 
   async listAccounts(ownerId: string = 'local-dev-owner'): Promise<TTDAccount[]> {
+    const fs = this.getFirestore();
+    if (fs) {
+      try {
+        const snap = await fs.collection('ttdAccounts').where('ownerId', '==', ownerId).get();
+        if (!snap.empty) {
+          return snap.docs.map((d) => d.data() as TTDAccount);
+        }
+      } catch (err) {
+        logger.warn('Firestore listAccounts fallback to SQLite', { error: String(err) });
+      }
+    }
     const rows = this.db
       .prepare(`SELECT * FROM ttd_accounts WHERE owner_id = ? ORDER BY account_role ASC, created_at ASC`)
       .all(ownerId) as Array<Record<string, unknown>>;
@@ -66,6 +77,17 @@ export class TTDAccountManager {
   }
 
   async getAccountById(id: string, ownerId: string = 'local-dev-owner'): Promise<TTDAccount | null> {
+    const fs = this.getFirestore();
+    if (fs) {
+      try {
+        const doc = await fs.collection('ttdAccounts').doc(id).get();
+        if (doc.exists && doc.data()?.ownerId === ownerId) {
+          return doc.data() as TTDAccount;
+        }
+      } catch {
+        // fallback
+      }
+    }
     const row = this.db
       .prepare(`SELECT * FROM ttd_accounts WHERE id = ? AND owner_id = ?`)
       .get(id, ownerId) as Record<string, unknown> | undefined;

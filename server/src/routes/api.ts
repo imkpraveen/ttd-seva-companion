@@ -81,6 +81,16 @@ export function createApiRouter(modules: AppModules): Router {
       if (modules.repo) {
         const cur = await modules.repo.getSystemHealth();
         await modules.repo.updateSystemHealth({ monitorRunsTotal: cur.monitorRunsTotal + 1 });
+        await modules.repo.recordMonitorRun({
+          id: crypto.randomUUID(),
+          workerId: ownerId,
+          status: 'success',
+          checkedSources: result.checkedSources,
+          newCount: result.newAnnouncements.length,
+          changedCount: result.changedAnnouncements.length,
+          durationMs: result.durationMs,
+          executedAt: new Date().toISOString(),
+        });
       }
       res.json({ ...result, dispatchedCount: dispatched.length, worker: modules.monitor.getHealth() });
     } catch (err) {
@@ -91,6 +101,17 @@ export function createApiRouter(modules: AppModules): Router {
           monitorFailuresTotal: cur.monitorFailuresTotal + 1,
           lastError: err instanceof Error ? err.message : String(err),
         });
+        await modules.repo.recordMonitorRun({
+          id: crypto.randomUUID(),
+          workerId: ownerId,
+          status: 'failed',
+          checkedSources: 0,
+          newCount: 0,
+          changedCount: 0,
+          durationMs: 0,
+          errorMessage: err instanceof Error ? err.message : String(err),
+          executedAt: new Date().toISOString(),
+        });
       }
       res.status(500).json({ error: 'Scheduled monitor run failed' });
     } finally {
@@ -98,6 +119,10 @@ export function createApiRouter(modules: AppModules): Router {
         await modules.lockManager.release('ttd-monitor-job', ownerId);
       }
     }
+  });
+
+  router.get('/monitor/runs', requireFirebaseAuth, async (_req, res) => {
+    res.json(modules.repo ? await modules.repo.listMonitorRuns() : []);
   });
 
   // Services Catalogue
@@ -439,6 +464,33 @@ export function createApiRouter(modules: AppModules): Router {
     }
   });
 
+  router.get('/ttd-accounts/:id/gmail/auth-url', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.ttdAccounts) {
+      res.status(501).json({ error: 'TTDAccountManager unavailable' });
+      return;
+    }
+    const account = await modules.ttdAccounts.getAccountById(
+      String(req.params.id),
+      req.user?.uid || 'local-dev-owner'
+    );
+    if (!account) {
+      res.status(404).json({ error: 'Account not found' });
+      return;
+    }
+    const { GmailIntegrationManager } = await import('../modules/GmailIntegrationManager.js');
+    const gmail = new GmailIntegrationManager(modules.ttdAccounts);
+    const url = gmail.buildOAuthConsentUrl({
+      gmailAddress: account.gmailAddress,
+      ttdAccountId: account.id,
+      redirectUri: `${req.protocol}://${req.get('host')}/api/ttd-accounts/gmail/callback`,
+    });
+    res.json({ configured: Boolean(url), authUrl: url, scopes: ['https://www.googleapis.com/auth/gmail.readonly'] });
+  });
+
+  router.get('/notifications/history', requireFirebaseAuth, async (_req, res) => {
+    res.json(modules.repo ? await modules.repo.listNotificationHistory() : []);
+  });
+
   // Guided Booking Assistant (persisted sessions!)
   router.get('/assistant/sessions', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
     res.json(await modules.assistant.listSessions(req.user?.uid || 'local-dev-owner'));
@@ -507,10 +559,10 @@ export function createApiRouter(modules: AppModules): Router {
   });
 
   // Booking History & Confirmation Tracking
-  router.get('/bookings', requireFirebaseAuth, (req, res) => {
+  router.get('/bookings', requireFirebaseAuth, async (req, res) => {
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
     const ttdAccountId = typeof req.query.ttdAccountId === 'string' ? req.query.ttdAccountId : undefined;
-    res.json(modules.history.listBookings(status, ttdAccountId));
+    res.json(await modules.history.listBookingsAsync(status, ttdAccountId));
   });
 
   router.post('/bookings', requireFirebaseAuth, (req, res) => {

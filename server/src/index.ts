@@ -33,8 +33,8 @@ export function createApp(customDbPath?: string) {
   const services = new ServiceCatalogueManager(db);
   const sources = new SourceVerificationManager(db);
   const preferences = new UserPreferenceManager(db);
-  const notifications = new NotificationManager(db);
-  const history = new BookingHistoryManager(db);
+  const notifications = new NotificationManager(db, repo);
+  const history = new BookingHistoryManager(db, repo);
   const assistant = new BookingAssistant(history, repo);
   const memory = new MemoryManager(repo);
   const ttdAccounts = new TTDAccountManager(db);
