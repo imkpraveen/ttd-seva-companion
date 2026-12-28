@@ -9,6 +9,8 @@ import { AgentService } from '../modules/AgentService.js';
 import { AnnouncementMonitor } from '../modules/AnnouncementMonitor.js';
 import { BookingAssistant } from '../modules/BookingAssistant.js';
 import { BookingHistoryManager } from '../modules/BookingHistoryManager.js';
+import { BookingWorkflowEngine } from '../modules/BookingWorkflowEngine.js';
+import { CloudBrowserAgent } from '../modules/CloudBrowserAgent.js';
 import { MemoryManager } from '../modules/MemoryManager.js';
 import { NotificationManager } from '../modules/NotificationManager.js';
 import { ServiceCatalogueManager } from '../modules/serviceCatalogue.js';
@@ -31,6 +33,8 @@ export interface AppModules {
   memory?: MemoryManager;
   repo?: DataRepository;
   lockManager?: DistributedLockManager;
+  workflowEngine?: BookingWorkflowEngine;
+  browserAgent?: CloudBrowserAgent;
 }
 
 export function createApiRouter(modules: AppModules): Router {
@@ -618,6 +622,182 @@ export function createApiRouter(modules: AppModules): Router {
       return;
     }
     res.json(await modules.repo.listConversationMessages(req.user?.uid || 'local-dev-owner'));
+  });
+
+  // Agentic Booking Workflows (24-state persistent state machine)
+  router.get('/workflows', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.workflowEngine) {
+      res.json([]);
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    res.json(await modules.workflowEngine.listWorkflows(ownerId));
+  });
+
+  router.post('/workflows', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    const schema = z.object({
+      serviceId: z.string().min(1),
+      bookingMonth: z.string().optional(),
+      preferredDate: z.string().optional(),
+      pilgrimCount: z.number().int().min(1).max(10).optional(),
+      ttdAccountId: z.string().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    const workflow = await modules.agent.executeToolCall('prepareSevaBooking', parsed.data, ownerId);
+    res.status(201).json(workflow);
+  });
+
+  router.get('/workflows/:id', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.workflowEngine) {
+      res.status(404).json({ error: 'Workflow engine unavailable' });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    const wf = await modules.workflowEngine.getWorkflow(String(req.params.id));
+    if (!wf || wf.ownerId !== ownerId) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+    res.json(wf);
+  });
+
+  router.post('/workflows/:id/step', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.workflowEngine) {
+      res.status(400).json({ error: 'Workflow engine unavailable' });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    const workflowId = String(req.params.id);
+    const existing = await modules.workflowEngine.getWorkflow(workflowId);
+    if (!existing || existing.ownerId !== ownerId) {
+      res.status(404).json({ error: 'Workflow not found' });
+      return;
+    }
+
+    const schema = z.object({
+      action: z.enum([
+        'selectAccount',
+        'createBrowserSession',
+        'checkAvailability',
+        'pauseForAuth',
+        'resumeAfterAuth',
+        'requestApproval',
+        'approveAndSubmit',
+        'requestPaymentHandoff',
+        'verifyConfirmation',
+        'cancel',
+      ]),
+      ttdAccountId: z.string().optional(),
+      accountRole: z.enum(['primary', 'secondary']).optional(),
+      targetUrl: z.string().url().optional(),
+      availabilityUrl: z.string().url().optional(),
+      reason: z.enum(['AUTHENTICATION_REQUIRED', 'OTP_REQUIRED', 'CAPTCHA_REQUIRED', 'USER_ACTION_REQUIRED']).optional(),
+      message: z.string().optional(),
+      verificationUrl: z.string().url().optional(),
+      displayedAmountInr: z.number().nonnegative().optional(),
+      idempotencyKey: z.string().optional(),
+      userApproved: z.boolean().optional(),
+      paymentUrl: z.string().url().optional(),
+      bookingReference: z.string().optional(),
+      confirmationEvidence: z.string().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+
+    try {
+      const p = parsed.data;
+      switch (p.action) {
+        case 'selectAccount':
+          res.json(await modules.agent.executeToolCall('selectTTDAccount', { workflowId, ttdAccountId: p.ttdAccountId, accountRole: p.accountRole }, ownerId));
+          return;
+        case 'createBrowserSession':
+          res.json(await modules.agent.executeToolCall('createCloudBrowserSession', { workflowId, targetUrl: p.targetUrl }, ownerId));
+          return;
+        case 'checkAvailability':
+          res.json(await modules.agent.executeToolCall('checkOfficialAvailability', { workflowId, sessionId: existing.browserSessionId, availabilityUrl: p.availabilityUrl }, ownerId));
+          return;
+        case 'pauseForAuth':
+          res.json(await modules.agent.executeToolCall('requestHumanAuthentication', { workflowId, sessionId: existing.browserSessionId, reason: p.reason || 'OTP_REQUIRED', message: p.message }, ownerId));
+          return;
+        case 'resumeAfterAuth':
+          res.json(await modules.agent.executeToolCall('resumeBookingWorkflow', { workflowId, sessionId: existing.browserSessionId || undefined, verificationUrl: p.verificationUrl }, ownerId));
+          return;
+        case 'requestApproval':
+          res.json(await modules.agent.executeToolCall('requestBookingApproval', { workflowId, displayedAmountInr: p.displayedAmountInr, notes: p.message }, ownerId));
+          return;
+        case 'approveAndSubmit':
+          res.json(await modules.agent.executeToolCall('submitPermittedBooking', { workflowId, idempotencyKey: p.idempotencyKey || crypto.randomUUID(), userApproved: Boolean(p.userApproved) }, ownerId));
+          return;
+        case 'requestPaymentHandoff':
+          res.json(await modules.agent.executeToolCall('requestPaymentHandoff', { workflowId, sessionId: existing.browserSessionId || undefined, paymentUrl: p.paymentUrl }, ownerId));
+          return;
+        case 'verifyConfirmation': {
+          const result = await modules.agent.executeToolCall('verifyBookingConfirmation', {
+            workflowId,
+            bookingReference: p.bookingReference,
+            confirmationEvidence: p.confirmationEvidence,
+          }, ownerId);
+          await modules.agent.executeToolCall('saveBookingRecord', {
+            workflowId,
+            bookingReference: p.bookingReference,
+          }, ownerId);
+          res.json(result);
+          return;
+        }
+        case 'cancel': {
+          const { workflow } = await modules.workflowEngine.transition(workflowId, 'CANCELLED', p.message || 'Cancelled by user');
+          if (existing.browserSessionId && modules.browserAgent) {
+            await modules.browserAgent.closeSession(existing.browserSessionId, false);
+          }
+          res.json(workflow);
+          return;
+        }
+      }
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Workflow step failed' });
+    }
+  });
+
+  router.get('/browser-sessions/:id', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.browserAgent) {
+      res.status(404).json({ error: 'Browser agent unavailable' });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    const session = await modules.browserAgent.getSession(String(req.params.id));
+    if (!session || session.ownerId !== ownerId) {
+      res.status(404).json({ error: 'Browser session not found' });
+      return;
+    }
+    res.json(session);
+  });
+
+  router.post('/browser-sessions/:id/resume', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    if (!modules.browserAgent) {
+      res.status(404).json({ error: 'Browser agent unavailable' });
+      return;
+    }
+    const ownerId = req.user?.uid || 'local-dev-owner';
+    const existing = await modules.browserAgent.getSession(String(req.params.id));
+    if (!existing || existing.ownerId !== ownerId) {
+      res.status(404).json({ error: 'Browser session not found' });
+      return;
+    }
+    const schema = z.object({ verificationUrl: z.string().url().optional(), notes: z.string().optional() });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    res.json(await modules.browserAgent.resumeAfterHuman(existing.id, parsed.data));
   });
 
   return router;

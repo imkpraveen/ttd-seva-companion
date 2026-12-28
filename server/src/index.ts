@@ -13,6 +13,8 @@ import { AgentService } from './modules/AgentService.js';
 import { AnnouncementMonitor } from './modules/AnnouncementMonitor.js';
 import { BookingAssistant } from './modules/BookingAssistant.js';
 import { BookingHistoryManager } from './modules/BookingHistoryManager.js';
+import { BookingWorkflowEngine } from './modules/BookingWorkflowEngine.js';
+import { CloudBrowserAgent } from './modules/CloudBrowserAgent.js';
 import { MemoryManager } from './modules/MemoryManager.js';
 import { NotificationManager } from './modules/NotificationManager.js';
 import { ServiceCatalogueManager } from './modules/serviceCatalogue.js';
@@ -66,7 +68,9 @@ export function createApp(customDbPath?: string) {
     repo
   );
 
-  const agent = new AgentService(monitor, preferences, notifications, history, services, memory, repo, ttdAccounts);
+  const workflowEngine = new BookingWorkflowEngine(repo);
+  const browserAgent = new CloudBrowserAgent(repo);
+  const agent = new AgentService(monitor, preferences, notifications, history, services, memory, repo, ttdAccounts, workflowEngine, browserAgent);
 
   const app = express();
   app.set('trust proxy', 1);
@@ -98,6 +102,8 @@ export function createApp(customDbPath?: string) {
     memory,
     repo,
     lockManager,
+    workflowEngine,
+    browserAgent,
   }));
 
   const clientDist = path.resolve(__dirname, '../../client/dist');

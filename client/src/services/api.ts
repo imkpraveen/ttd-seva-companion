@@ -152,4 +152,65 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ query }),
     }),
+
+  getWorkflows: () => request<AgenticWorkflow[]>('/api/workflows'),
+  createWorkflow: (payload: {
+    serviceId: string;
+    bookingMonth?: string;
+    preferredDate?: string;
+    pilgrimCount?: number;
+    ttdAccountId?: string;
+  }) =>
+    request<AgenticWorkflow>('/api/workflows', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  stepWorkflow: (workflowId: string, payload: Record<string, unknown>) =>
+    request<unknown>(`/api/workflows/${workflowId}/step`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getBrowserSession: (sessionId: string) =>
+    request<CloudBrowserSessionInfo>(`/api/browser-sessions/${sessionId}`),
 };
+
+export interface AgenticWorkflow {
+  workflowId: string;
+  ownerId: string;
+  serviceId: string;
+  serviceName: string;
+  bookingMonth: string;
+  preferredDate: string;
+  pilgrimCount: number;
+  ttdAccountId: string | null;
+  ttdAccountName: string | null;
+  browserSessionId: string | null;
+  state: string;
+  officialAmountInr: number | null;
+  userApprovedSubmission: boolean;
+  bookingReference: string | null;
+  confirmationEvidence: string | null;
+  history: Array<{ from: string; to: string; timestamp: string; reason: string }>;
+  updatedAt: string;
+}
+
+export interface CloudBrowserSessionInfo {
+  id: string;
+  mode: string;
+  status: string;
+  pauseReason: string | null;
+  pauseMessage: string | null;
+  currentUrl: string;
+  remoteStreamUrl: string | null;
+  lastScreenshotBase64: string | null;
+  lastDomSnapshot: {
+    title: string;
+    statusCode: number | null;
+    detectedPrompt: string | null;
+    availableDates: string[];
+    bookingReference: string | null;
+    displayedAmountInr: number | null;
+    textExcerpt: string;
+  } | null;
+}
+

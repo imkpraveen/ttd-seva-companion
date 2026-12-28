@@ -58,6 +58,7 @@ import {
 } from '@mui/material';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { AgentBar } from './components/AgentBar';
+import { AgenticBookingView } from './components/AgenticBookingView';
 import { BookingAssistantDialog } from './components/BookingAssistantDialog';
 import { BookingPreparationView } from './components/BookingPreparationView';
 import { KnowledgeCentreView } from './components/KnowledgeCentreView';
@@ -678,12 +679,19 @@ export default function App() {
 
             {/* 3: BOOKING PREPARATION */}
             {activeTab === 3 && (
-              <BookingPreparationView
-                services={services}
-                accounts={ttdAccounts}
-                defaultProfile={profiles[0] || null}
-                onStartGuidedBooking={handleLaunchAssistant}
-              />
+              <>
+                <BookingPreparationView
+                  services={services}
+                  accounts={ttdAccounts}
+                  defaultProfile={profiles[0] || null}
+                  onStartGuidedBooking={handleLaunchAssistant}
+                />
+                <AgenticBookingView
+                  services={services}
+                  accounts={ttdAccounts}
+                  onRefreshBookings={loadAll}
+                />
+              </>
             )}
 
             {/* 4: BOOKING HISTORY */}

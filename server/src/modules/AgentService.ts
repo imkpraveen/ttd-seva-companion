@@ -5,9 +5,12 @@ import { DataRepository } from '../db/repository.js';
 import { nowIstIso } from '../utils/timezone.js';
 import { AnnouncementMonitor } from './AnnouncementMonitor.js';
 import { BookingHistoryManager } from './BookingHistoryManager.js';
+import { BookingWorkflowEngine } from './BookingWorkflowEngine.js';
+import { CloudBrowserAgent, type HumanPauseReason } from './CloudBrowserAgent.js';
 import { MemoryManager } from './MemoryManager.js';
 import { NotificationManager } from './NotificationManager.js';
 import { ServiceCatalogueManager } from './serviceCatalogue.js';
+import { getServiceBookingRule } from './ServiceBookingRules.js';
 import { TTDAccountManager } from './TTDAccountManager.js';
 import { TTD_KNOWLEDGE_BASE } from './TTDKnowledgeBase.js';
 import { ttdServiceClassifier } from './TTDServiceClassifier.js';
@@ -39,15 +42,31 @@ export interface AgentResponse {
 
 export const AGENT_TOOL_NAMES = [
   'getTTDServices',
+  'getServiceBookingRules',
+  'getTTDAccounts',
+  'selectTTDAccount',
+  'getReleaseStatus',
+  'checkOfficialAvailability',
+  'prepareSevaBooking',
+  'validateBookingDetails',
+  'createCloudBrowserSession',
+  'getBrowserSessionStatus',
+  'requestHumanAuthentication',
+  'resumeBookingWorkflow',
+  'requestBookingApproval',
+  'submitPermittedBooking',
+  'requestPaymentHandoff',
+  'verifyBookingConfirmation',
+  'saveBookingRecord',
+  'getBookingHistory',
+  // Legacy aliases retained for backward compatibility
   'getReleaseCalendar',
   'getLatestAnnouncements',
   'getTTDAccount',
-  'getBookingHistory',
   'prepareBooking',
   'validateBookingPreparation',
   'createReleaseMonitor',
   'createReminder',
-  'verifyBookingConfirmation',
 ] as const;
 
 export const OPENAI_TOOL_DEFINITIONS = [
@@ -62,23 +81,15 @@ export const OPENAI_TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
-      name: 'getReleaseCalendar',
-      description: 'Get upcoming TTD release dates and confirmation statuses.',
-      parameters: { type: 'object', properties: { serviceId: { type: 'string' }, month: { type: 'string' } }, additionalProperties: false },
+      name: 'getServiceBookingRules',
+      description: 'Get verified booking method, quota mechanism, release schedule, required details, and payment rules for a specific TTD service.',
+      parameters: { type: 'object', properties: { serviceId: { type: 'string' } }, required: ['serviceId'], additionalProperties: false },
     },
   },
   {
     type: 'function',
     function: {
-      name: 'getLatestAnnouncements',
-      description: 'Get latest parsed TTD announcements from official sources.',
-      parameters: { type: 'object', properties: { limit: { type: 'number' } }, additionalProperties: false },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'getTTDAccount',
+      name: 'getTTDAccounts',
       description: 'Retrieve configured personal TTD accounts (primary/secondary) without sensitive credentials.',
       parameters: { type: 'object', properties: { role: { type: 'string', enum: ['primary', 'secondary', 'all'] } }, additionalProperties: false },
     },
@@ -86,22 +97,58 @@ export const OPENAI_TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
-      name: 'getBookingHistory',
-      description: 'Retrieve booking history optionally filtered by ttdAccountId or status.',
-      parameters: { type: 'object', properties: { ttdAccountId: { type: 'string' }, status: { type: 'string' } }, additionalProperties: false },
+      name: 'selectTTDAccount',
+      description: 'Select PRIMARY_ACCOUNT or SECONDARY_ACCOUNT for a booking workflow.',
+      parameters: {
+        type: 'object',
+        properties: {
+          workflowId: { type: 'string' },
+          accountRole: { type: 'string', enum: ['primary', 'secondary'] },
+          ttdAccountId: { type: 'string' },
+        },
+        required: ['workflowId'],
+        additionalProperties: false,
+      },
     },
   },
   {
     type: 'function',
     function: {
-      name: 'prepareBooking',
-      description: 'Prepare a guided booking brief for a specific service and TTD account.',
+      name: 'getReleaseStatus',
+      description: 'Get official release status and announcements for a TTD service and/or booking month.',
+      parameters: { type: 'object', properties: { serviceId: { type: 'string' }, month: { type: 'string' }, limit: { type: 'number' } }, additionalProperties: false },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'checkOfficialAvailability',
+      description: 'Check portal availability inside an active cloud browser session.',
+      parameters: {
+        type: 'object',
+        properties: {
+          workflowId: { type: 'string' },
+          sessionId: { type: 'string' },
+          availabilityUrl: { type: 'string' },
+        },
+        required: ['workflowId', 'sessionId'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'prepareSevaBooking',
+      description: 'Create or advance a persistent booking workflow with service, month, preferred date, pilgrim count, and TTD account.',
       parameters: {
         type: 'object',
         properties: {
           serviceId: { type: 'string' },
-          ttdAccountId: { type: 'string' },
+          bookingMonth: { type: 'string' },
           preferredDate: { type: 'string' },
+          pilgrimCount: { type: 'number' },
+          ttdAccountId: { type: 'string' },
         },
         required: ['serviceId'],
         additionalProperties: false,
@@ -111,8 +158,8 @@ export const OPENAI_TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
-      name: 'validateBookingPreparation',
-      description: 'Validate pilgrim count, date format, and TTD rule eligibility before opening portal.',
+      name: 'validateBookingDetails',
+      description: 'Validate pilgrim count, date format, and service booking rules before opening the portal.',
       parameters: {
         type: 'object',
         properties: {
@@ -128,25 +175,160 @@ export const OPENAI_TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
-      name: 'createReleaseMonitor',
-      description: 'Enable monitoring for a specific TTD service.',
-      parameters: { type: 'object', properties: { serviceId: { type: 'string' } }, required: ['serviceId'], additionalProperties: false },
+      name: 'createCloudBrowserSession',
+      description: 'Create an isolated per-account cloud browser session for the booking workflow.',
+      parameters: {
+        type: 'object',
+        properties: {
+          workflowId: { type: 'string' },
+          targetUrl: { type: 'string' },
+        },
+        required: ['workflowId'],
+        additionalProperties: false,
+      },
     },
   },
   {
     type: 'function',
     function: {
-      name: 'createReminder',
-      description: 'Schedule 1-day and 30-min reminders for a confirmed/tentative release.',
-      parameters: { type: 'object', properties: { releaseId: { type: 'string' } }, required: ['releaseId'], additionalProperties: false },
+      name: 'getBrowserSessionStatus',
+      description: 'Inspect the current cloud browser session status, URL, DOM snapshot, or human pause reason.',
+      parameters: {
+        type: 'object',
+        properties: { sessionId: { type: 'string' } },
+        required: ['sessionId'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'requestHumanAuthentication',
+      description: 'Pause the browser and workflow for human-in-the-loop TTD login, OTP, or CAPTCHA completion.',
+      parameters: {
+        type: 'object',
+        properties: {
+          workflowId: { type: 'string' },
+          sessionId: { type: 'string' },
+          reason: { type: 'string', enum: ['AUTHENTICATION_REQUIRED', 'OTP_REQUIRED', 'CAPTCHA_REQUIRED', 'USER_ACTION_REQUIRED'] },
+          message: { type: 'string' },
+        },
+        required: ['workflowId', 'sessionId', 'reason'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'resumeBookingWorkflow',
+      description: 'Resume a paused booking workflow after the user completes authentication, OTP, or CAPTCHA.',
+      parameters: {
+        type: 'object',
+        properties: {
+          workflowId: { type: 'string' },
+          sessionId: { type: 'string' },
+          verificationUrl: { type: 'string' },
+        },
+        required: ['workflowId'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'requestBookingApproval',
+      description: 'Present final booking summary (account, seva, date, pilgrims, amount) and move workflow to AWAITING_USER_APPROVAL.',
+      parameters: {
+        type: 'object',
+        properties: {
+          workflowId: { type: 'string' },
+          displayedAmountInr: { type: 'number' },
+          notes: { type: 'string' },
+        },
+        required: ['workflowId'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'submitPermittedBooking',
+      description: 'Submit permitted booking step ONLY after explicit user approval has been recorded on the workflow.',
+      parameters: {
+        type: 'object',
+        properties: {
+          workflowId: { type: 'string' },
+          idempotencyKey: { type: 'string' },
+          userApproved: { type: 'boolean' },
+        },
+        required: ['workflowId', 'idempotencyKey', 'userApproved'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'requestPaymentHandoff',
+      description: 'Stop automation and hand over official payment interface to the user.',
+      parameters: {
+        type: 'object',
+        properties: {
+          workflowId: { type: 'string' },
+          sessionId: { type: 'string' },
+          paymentUrl: { type: 'string' },
+        },
+        required: ['workflowId'],
+        additionalProperties: false,
+      },
     },
   },
   {
     type: 'function',
     function: {
       name: 'verifyBookingConfirmation',
-      description: 'Check whether a booking record has a verified confirmation reference and paid status.',
-      parameters: { type: 'object', properties: { bookingId: { type: 'string' } }, required: ['bookingId'], additionalProperties: false },
+      description: 'Verify official booking confirmation evidence (booking reference or official confirmation page/email) before marking CONFIRMED.',
+      parameters: {
+        type: 'object',
+        properties: {
+          bookingId: { type: 'string' },
+          workflowId: { type: 'string' },
+          bookingReference: { type: 'string' },
+          confirmationEvidence: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'saveBookingRecord',
+      description: 'Persist a verified booking record associated with the specific TTD account.',
+      parameters: {
+        type: 'object',
+        properties: {
+          workflowId: { type: 'string' },
+          bookingReference: { type: 'string' },
+          darshanDate: { type: 'string' },
+          status: { type: 'string', enum: ['confirmed', 'pending_payment', 'failed', 'cancelled'] },
+          paymentStatus: { type: 'string', enum: ['paid', 'pending', 'failed', 'not_required'] },
+        },
+        required: ['workflowId', 'bookingReference'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'getBookingHistory',
+      description: 'Retrieve booking history optionally filtered by ttdAccountId or status.',
+      parameters: { type: 'object', properties: { ttdAccountId: { type: 'string' }, status: { type: 'string' } }, additionalProperties: false },
     },
   },
 ];
@@ -160,7 +342,9 @@ export class AgentService {
     private readonly services?: ServiceCatalogueManager,
     private readonly memory?: MemoryManager,
     private readonly repo?: DataRepository,
-    private readonly accounts?: TTDAccountManager
+    private readonly accounts?: TTDAccountManager,
+    private readonly workflows?: BookingWorkflowEngine,
+    private readonly browser?: CloudBrowserAgent
   ) {}
 
   async executeToolCall(toolName: string, rawArgs: unknown, ownerId: string = 'local-dev-owner'): Promise<unknown> {
@@ -170,22 +354,82 @@ export class AgentService {
         const list = this.services?.listServices() || [];
         return args.category ? list.filter((s) => s.category === args.category) : list;
       }
+      case 'getServiceBookingRules': {
+        const args = z.object({ serviceId: z.string().min(1) }).parse(rawArgs);
+        const rule = getServiceBookingRule(args.serviceId);
+        if (!rule) throw new Error(`No booking rule found for service: ${args.serviceId}`);
+        return rule;
+      }
+      case 'getReleaseStatus':
       case 'getReleaseCalendar':
       case 'getLatestAnnouncements': {
-        const args = z.object({ serviceId: z.string().optional(), limit: z.number().int().min(1).max(20).optional() }).parse(rawArgs || {});
+        const args = z.object({ serviceId: z.string().optional(), month: z.string().optional(), limit: z.number().int().min(1).max(20).optional() }).parse(rawArgs || {});
         const all = this.monitor.listAnnouncements();
-        const filtered = args.serviceId ? all.filter((r) => r.serviceId === args.serviceId) : all;
+        const filtered = all.filter((r) => {
+          if (args.serviceId && r.serviceId !== args.serviceId) return false;
+          if (args.month && r.bookingMonth && !r.bookingMonth.toLowerCase().includes(args.month.toLowerCase())) return false;
+          return true;
+        });
         return filtered.slice(0, args.limit || 10);
       }
+      case 'getTTDAccounts':
       case 'getTTDAccount': {
         const args = z.object({ role: z.enum(['primary', 'secondary', 'all']).optional() }).parse(rawArgs || {});
         const list = this.accounts ? await this.accounts.listAccounts(ownerId) : [];
         return args.role && args.role !== 'all' ? list.filter((a) => a.accountRole === args.role) : list;
       }
-      case 'getBookingHistory': {
-        const args = z.object({ ttdAccountId: z.string().optional(), status: z.string().optional() }).parse(rawArgs || {});
-        return this.history.listBookings(args.status, args.ttdAccountId);
+      case 'selectTTDAccount': {
+        if (!this.workflows || !this.accounts) throw new Error('Workflow/Account engine not configured');
+        const args = z.object({
+          workflowId: z.string().min(1),
+          accountRole: z.enum(['primary', 'secondary']).optional(),
+          ttdAccountId: z.string().optional(),
+        }).parse(rawArgs);
+        const all = await this.accounts.listAccounts(ownerId);
+        const selected = args.ttdAccountId
+          ? all.find((a) => a.id === args.ttdAccountId)
+          : all.find((a) => a.accountRole === args.accountRole);
+        if (!selected) throw new Error('Requested TTD account not found');
+        const result = await this.workflows.transition(args.workflowId, 'ACCOUNT_SELECTED', `Selected ${selected.friendlyName} (${selected.accountRole})`, {
+          patch: { ttdAccountId: selected.id, ttdAccountName: selected.friendlyName },
+        });
+        return result.workflow;
       }
+      case 'prepareSevaBooking':
+      case 'prepareBooking': {
+        const args = z.object({
+          serviceId: z.string().min(1),
+          bookingMonth: z.string().optional(),
+          preferredDate: z.string().optional(),
+          pilgrimCount: z.number().int().min(1).max(10).optional(),
+          ttdAccountId: z.string().optional(),
+        }).parse(rawArgs);
+        const service = this.services?.listServices().find((s) => s.id === args.serviceId);
+        const rule = getServiceBookingRule(args.serviceId);
+        if (!this.workflows) {
+          return { serviceId: args.serviceId, serviceName: service?.name ?? args.serviceId, rule };
+        }
+        const accounts = this.accounts ? await this.accounts.listAccounts(ownerId) : [];
+        const acct = args.ttdAccountId ? accounts.find((a) => a.id === args.ttdAccountId) : undefined;
+        let wf = await this.workflows.createWorkflow({
+          ownerId,
+          serviceId: args.serviceId,
+          serviceName: service?.name ?? rule?.serviceName ?? args.serviceId,
+          bookingMonth: args.bookingMonth,
+          preferredDate: args.preferredDate,
+          pilgrimCount: args.pilgrimCount ?? 1,
+          ttdAccountId: acct?.id ?? null,
+          ttdAccountName: acct?.friendlyName ?? null,
+        });
+        ({ workflow: wf } = await this.workflows.transition(wf.workflowId, 'SERVICE_IDENTIFIED', `Identified ${wf.serviceName}`));
+        if (acct) {
+          ({ workflow: wf } = await this.workflows.transition(wf.workflowId, 'ACCOUNT_SELECTED', `Account ${acct.friendlyName} selected`));
+        }
+        ({ workflow: wf } = await this.workflows.transition(wf.workflowId, 'PREPARATION', 'Prepared booking rules and checklist'));
+        ({ workflow: wf } = await this.workflows.transition(wf.workflowId, 'READY', 'Workflow ready for browser session'));
+        return wf;
+      }
+      case 'validateBookingDetails':
       case 'validateBookingPreparation': {
         const args = z
           .object({
@@ -194,8 +438,227 @@ export class AgentService {
             pilgrimCount: z.number().int().min(1).max(10),
           })
           .parse(rawArgs);
+        const rule = getServiceBookingRule(args.serviceId) as (ReturnType<typeof getServiceBookingRule> & { maxPilgrimsPerBooking?: number }) | null;
         const dateValid = !args.preferredDate || /^\d{4}-\d{2}-\d{2}$/.test(args.preferredDate);
-        return { valid: dateValid, serviceId: args.serviceId, pilgrimCount: args.pilgrimCount };
+        const maxPilgrims = rule?.maxPilgrimsPerBooking ?? 10;
+        const withinLimit = args.pilgrimCount <= maxPilgrims;
+        return {
+          valid: dateValid && withinLimit,
+          dateValid,
+          withinLimit,
+          maxPilgrimsPerBooking: maxPilgrims,
+          serviceId: args.serviceId,
+          pilgrimCount: args.pilgrimCount,
+        };
+      }
+      case 'createCloudBrowserSession': {
+        if (!this.workflows || !this.browser) throw new Error('Workflow/Browser engine not configured');
+        const args = z.object({ workflowId: z.string().min(1), targetUrl: z.string().url().optional() }).parse(rawArgs);
+        const wf = await this.workflows.getWorkflow(args.workflowId);
+        if (!wf) throw new Error(`Workflow not found: ${args.workflowId}`);
+        if (!wf.ttdAccountId) throw new Error('TTD account must be selected before creating a browser session');
+        const accounts = this.accounts ? await this.accounts.listAccounts(ownerId) : [];
+        const acct = accounts.find((a) => a.id === wf.ttdAccountId);
+        const accountRole = acct?.accountRole === 'secondary' ? 'SECONDARY_ACCOUNT' : 'PRIMARY_ACCOUNT';
+        const rule = getServiceBookingRule(wf.serviceId);
+        const targetUrl = args.targetUrl ?? rule?.officialSourceUrl ?? 'https://ttdevasthanams.ap.gov.in/';
+        const session = await this.browser.createSession({
+          ownerId,
+          workflowId: wf.workflowId,
+          ttdAccountId: wf.ttdAccountId,
+          accountRole,
+          targetUrl,
+        });
+        await this.workflows.transition(wf.workflowId, 'BROWSER_SESSION_CREATED', `Created isolated ${accountRole} session`, {
+          patch: { browserSessionId: session.id },
+        });
+        const inspected = await this.browser.navigateAndInspect(session.id, targetUrl);
+        await this.workflows.transition(wf.workflowId, 'PORTAL_OPENED', `Opened ${targetUrl}`);
+        if (inspected.pauseReason) {
+          await this.workflows.transition(wf.workflowId, 'AUTHENTICATION_REQUIRED', `Paused for ${inspected.pauseReason}`);
+        }
+        return inspected;
+      }
+      case 'getBrowserSessionStatus': {
+        if (!this.browser) throw new Error('Browser engine not configured');
+        const args = z.object({ sessionId: z.string().min(1) }).parse(rawArgs);
+        const session = await this.browser.getSession(args.sessionId);
+        if (!session) throw new Error(`Browser session not found: ${args.sessionId}`);
+        return session;
+      }
+      case 'checkOfficialAvailability': {
+        if (!this.workflows || !this.browser) throw new Error('Workflow/Browser engine not configured');
+        const args = z.object({
+          workflowId: z.string().min(1),
+          sessionId: z.string().min(1),
+          availabilityUrl: z.string().url().optional(),
+        }).parse(rawArgs);
+        const inspected = await this.browser.navigateAndInspect(args.sessionId, args.availabilityUrl);
+        const availableDates = inspected.lastDomSnapshot?.availableDates ?? [];
+        const wf = await this.workflows.transition(
+          args.workflowId,
+          'AVAILABILITY_CHECKED',
+          `Checked availability (${availableDates.length} dates detected)`
+        );
+        return { workflow: wf.workflow, session: inspected, availableDates };
+      }
+      case 'requestHumanAuthentication': {
+        if (!this.workflows || !this.browser) throw new Error('Workflow/Browser engine not configured');
+        const args = z.object({
+          workflowId: z.string().min(1),
+          sessionId: z.string().min(1),
+          reason: z.enum(['AUTHENTICATION_REQUIRED', 'OTP_REQUIRED', 'CAPTCHA_REQUIRED', 'USER_ACTION_REQUIRED']),
+          message: z.string().optional(),
+        }).parse(rawArgs);
+        const session = await this.browser.pauseForHuman(
+          args.sessionId,
+          args.reason as HumanPauseReason,
+          args.message ?? `Human completion required: ${args.reason}`
+        );
+        const { workflow } = await this.workflows.transition(
+          args.workflowId,
+          'AUTHENTICATION_REQUIRED',
+          session.pauseMessage ?? args.reason
+        );
+        return { workflow, session };
+      }
+      case 'resumeBookingWorkflow': {
+        if (!this.workflows) throw new Error('Workflow engine not configured');
+        const args = z.object({
+          workflowId: z.string().min(1),
+          sessionId: z.string().optional(),
+          verificationUrl: z.string().url().optional(),
+        }).parse(rawArgs);
+        const session = args.sessionId && this.browser
+          ? await this.browser.resumeAfterHuman(args.sessionId, { verificationUrl: args.verificationUrl })
+          : null;
+        const { workflow } = await this.workflows.transition(
+          args.workflowId,
+          'AUTHENTICATED',
+          'Human authentication/OTP completed'
+        );
+        return { workflow, session };
+      }
+      case 'requestBookingApproval': {
+        if (!this.workflows) throw new Error('Workflow engine not configured');
+        const args = z.object({
+          workflowId: z.string().min(1),
+          displayedAmountInr: z.number().nonnegative().optional(),
+          notes: z.string().optional(),
+        }).parse(rawArgs);
+        const wf = await this.workflows.getWorkflow(args.workflowId);
+        if (!wf) throw new Error(`Workflow not found: ${args.workflowId}`);
+        await this.workflows.transition(args.workflowId, 'BOOKING_DETAILS_PREPARED', 'Prepared booking details', {
+          patch: { officialAmountInr: args.displayedAmountInr ?? wf.officialAmountInr },
+        });
+        await this.workflows.transition(args.workflowId, 'BOOKING_REVIEW', 'Ready for user review');
+        const { workflow } = await this.workflows.transition(
+          args.workflowId,
+          'AWAITING_USER_APPROVAL',
+          args.notes ?? 'Awaiting explicit user approval before submission'
+        );
+        return workflow;
+      }
+      case 'submitPermittedBooking': {
+        if (!this.workflows) throw new Error('Workflow engine not configured');
+        const args = z.object({
+          workflowId: z.string().min(1),
+          idempotencyKey: z.string().min(4),
+          userApproved: z.boolean(),
+        }).parse(rawArgs);
+        if (!args.userApproved) {
+          throw new Error('Explicit user approval is required before submitting booking');
+        }
+        const { workflow, deduplicated } = await this.workflows.transition(
+          args.workflowId,
+          'BOOKING_SUBMITTED',
+          'User approved permitted booking submission',
+          {
+            idempotencyKey: args.idempotencyKey,
+            patch: { userApprovedSubmission: true },
+          }
+        );
+        return { workflow, deduplicated };
+      }
+      case 'requestPaymentHandoff': {
+        if (!this.workflows) throw new Error('Workflow engine not configured');
+        const args = z.object({
+          workflowId: z.string().min(1),
+          sessionId: z.string().optional(),
+          paymentUrl: z.string().url().optional(),
+        }).parse(rawArgs);
+        const wfCurrent = await this.workflows.getWorkflow(args.workflowId);
+        if (!wfCurrent) throw new Error(`Workflow not found: ${args.workflowId}`);
+        const rule = getServiceBookingRule(wfCurrent.serviceId);
+        const paymentUrl = args.paymentUrl ?? rule?.officialSourceUrl ?? 'https://ttdevasthanams.ap.gov.in/';
+        const session = args.sessionId && this.browser
+          ? await this.browser.handoffToPayment(args.sessionId, paymentUrl)
+          : null;
+        const { workflow } = await this.workflows.transition(
+          args.workflowId,
+          'PAYMENT_PENDING',
+          'Handed over to user for payment authorization'
+        );
+        return { workflow, session, paymentUrl };
+      }
+      case 'verifyBookingConfirmation': {
+        const args = z.object({
+          bookingId: z.string().optional(),
+          workflowId: z.string().optional(),
+          bookingReference: z.string().optional(),
+          confirmationEvidence: z.string().optional(),
+        }).parse(rawArgs || {});
+        if (args.workflowId && this.workflows) {
+          if (!args.bookingReference || !args.confirmationEvidence) {
+            throw new Error('Official bookingReference and confirmationEvidence are required to verify confirmation');
+          }
+          await this.workflows.transition(args.workflowId, 'PAYMENT_COMPLETED', 'User completed payment');
+          await this.workflows.transition(args.workflowId, 'CONFIRMATION_PENDING', 'Verifying official confirmation evidence');
+          const { workflow } = await this.workflows.transition(args.workflowId, 'CONFIRMED', 'Verified official TTD confirmation', {
+            patch: {
+              bookingReference: args.bookingReference,
+              confirmationEvidence: args.confirmationEvidence,
+            },
+          });
+          return { confirmed: true, workflow };
+        }
+        if (args.bookingId) {
+          const rec = this.history.getBookingById(args.bookingId);
+          if (!rec) throw new Error('Booking not found');
+          return { confirmed: rec.status === 'confirmed' && rec.paymentStatus === 'paid', status: rec.status, paymentStatus: rec.paymentStatus };
+        }
+        throw new Error('Provide either workflowId with evidence or bookingId');
+      }
+      case 'saveBookingRecord': {
+        if (!this.workflows) throw new Error('Workflow engine not configured');
+        const args = z.object({
+          workflowId: z.string().min(1),
+          bookingReference: z.string().min(1),
+          darshanDate: z.string().optional(),
+          status: z.enum(['draft', 'in_progress', 'awaiting_payment', 'confirmed', 'failed', 'cancelled']).optional(),
+          paymentStatus: z.enum(['unpaid', 'pending_verification', 'paid', 'failed']).optional(),
+        }).parse(rawArgs);
+        const wf = await this.workflows.getWorkflow(args.workflowId);
+        if (!wf) throw new Error(`Workflow not found: ${args.workflowId}`);
+        const rule = getServiceBookingRule(wf.serviceId);
+        const record = this.history.createBooking({
+          ttdAccountId: wf.ttdAccountId ?? undefined,
+          ttdAccountName: wf.ttdAccountName ?? undefined,
+          serviceId: wf.serviceId,
+          serviceName: wf.serviceName,
+          bookingReference: args.bookingReference,
+          darshanOrSevaDate: args.darshanDate ?? wf.preferredDate ?? wf.bookingMonth ?? nowIstIso().slice(0, 10),
+          pilgrimCount: wf.pilgrimCount,
+          officialUrl: rule?.officialSourceUrl ?? 'https://ttdevasthanams.ap.gov.in/',
+          status: args.status ?? 'confirmed',
+          paymentStatus: args.paymentStatus ?? 'paid',
+          confirmationNotes: `Workflow ${wf.workflowId} saved`,
+        });
+        return record;
+      }
+      case 'getBookingHistory': {
+        const args = z.object({ ttdAccountId: z.string().optional(), status: z.string().optional() }).parse(rawArgs || {});
+        return this.history.listBookings(args.status, args.ttdAccountId);
       }
       case 'createReleaseMonitor': {
         const args = z.object({ serviceId: z.string().min(1) }).parse(rawArgs);
@@ -206,12 +669,6 @@ export class AgentService {
         const rel = this.monitor.getAnnouncementById(args.releaseId);
         if (!rel) throw new Error('Release not found');
         return this.notifications.scheduleRemindersForRelease(rel, this.preferences.getDefaultProfile());
-      }
-      case 'verifyBookingConfirmation': {
-        const args = z.object({ bookingId: z.string().min(1) }).parse(rawArgs);
-        const rec = this.history.getBookingById(args.bookingId);
-        if (!rec) throw new Error('Booking not found');
-        return { confirmed: rec.status === 'confirmed' && rec.paymentStatus === 'paid', status: rec.status, paymentStatus: rec.paymentStatus };
       }
       default:
         throw new Error(`Unsupported or unauthorized tool: ${toolName}`);
