@@ -1,0 +1,330 @@
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import nodemailer from 'nodemailer';
+import { config } from '../config/env.js';
+import {
+  BookingProfile,
+  NotificationActionStatus,
+  NotificationItem,
+  NotificationSettings,
+  NotificationType,
+  ReleaseAnnouncement,
+} from '../types/domain.js';
+import { logger } from '../utils/logger.js';
+import { formatIstHuman, nowIstIso, subtractMinutesIst } from '../utils/timezone.js';
+
+const DEFAULT_SETTINGS: NotificationSettings = {
+  oneDayReminder: true,
+  thirtyMinReminder: true,
+  releaseLiveAlert: true,
+  desktopEnabled: true,
+  emailEnabled: Boolean(config.smtp.host && config.smtp.to),
+  telegramEnabled: Boolean(config.telegram.botToken && config.telegram.chatId),
+};
+
+export type DesktopEventListener = (notification: NotificationItem) => void;
+
+export class NotificationManager {
+  private listeners = new Set<DesktopEventListener>();
+
+  constructor(private readonly db: DatabaseSync) {}
+
+  subscribe(listener: DesktopEventListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  getSettings(): NotificationSettings {
+    const row = this.db
+      .prepare(`SELECT value_json FROM app_settings WHERE key = 'notification_settings'`)
+      .get() as { value_json: string } | undefined;
+
+    if (!row) return DEFAULT_SETTINGS;
+    return { ...DEFAULT_SETTINGS, ...(JSON.parse(row.value_json) as Partial<NotificationSettings>) };
+  }
+
+  updateSettings(patch: Partial<NotificationSettings>): NotificationSettings {
+    const merged = { ...this.getSettings(), ...patch };
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES ('notification_settings', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+      )
+      .run(JSON.stringify(merged), nowIstIso());
+    return merged;
+  }
+
+  scheduleRemindersForRelease(
+    release: ReleaseAnnouncement,
+    profile?: BookingProfile | null
+  ): NotificationItem[] {
+    const settings = this.getSettings();
+    const created: NotificationItem[] = [];
+    const channels: NotificationItem['channels'] = [];
+    if (settings.desktopEnabled) channels.push('desktop');
+    if (settings.emailEnabled) channels.push('email');
+    if (settings.telegramEnabled) channels.push('telegram');
+    if (channels.length === 0) channels.push('desktop');
+
+    const prefDate = profile?.preferredDates?.[0] || release.bookingMonth;
+    const pilgrims = profile?.pilgrimCount ?? 2;
+    const statusLabel =
+      release.confirmationStatus === 'confirmed' ? 'Officially Confirmed' : 'Expected (Tentative)';
+
+    if (settings.oneDayReminder) {
+      const scheduledFor = subtractMinutesIst(release.releaseTimestampIst, 24 * 60);
+      const item = this.createIfNew({
+        releaseId: release.id,
+        profileId: profile?.id || null,
+        type: 'one_day_before',
+        title: `TTD Booking Reminder – ${release.serviceName}`,
+        message: [
+          `Tomorrow at ${release.releaseTime} IST, ${release.serviceName} (${statusLabel}) applications are scheduled to open.`,
+          `Preferred date: ${prefDate} | Pilgrims: ${pilgrims} | Service: ${release.serviceName}`,
+          `Would you like to prepare for booking?`,
+        ].join('\n'),
+        channels,
+        scheduledFor,
+        dedupKey: `${release.id}:one_day_before:${release.releaseDate}`,
+      });
+      if (item) created.push(item);
+    }
+
+    if (settings.thirtyMinReminder) {
+      const scheduledFor = subtractMinutesIst(release.releaseTimestampIst, 30);
+      const item = this.createIfNew({
+        releaseId: release.id,
+        profileId: profile?.id || null,
+        type: 'thirty_minutes_before',
+        title: `30 Minutes Left – ${release.serviceName}`,
+        message: `${release.serviceName} booking opens in 30 minutes (${release.releaseTime} IST). Open TTD portal and sign in early.`,
+        channels,
+        scheduledFor,
+        dedupKey: `${release.id}:thirty_minutes_before:${release.releaseDate}`,
+      });
+      if (item) created.push(item);
+    }
+
+    if (settings.releaseLiveAlert) {
+      const item = this.createIfNew({
+        releaseId: release.id,
+        profileId: profile?.id || null,
+        type: 'release_live',
+        title: `Release Window Open – ${release.serviceName}`,
+        message: `${release.serviceName} release time (${formatIstHuman(release.releaseTimestampIst)}) has arrived. Click Confirm to launch the guided booking assistant.`,
+        channels,
+        scheduledFor: release.releaseTimestampIst,
+        dedupKey: `${release.id}:release_live:${release.releaseDate}`,
+      });
+      if (item) created.push(item);
+    }
+
+    return created;
+  }
+
+  async notifyImmediate(
+    release: ReleaseAnnouncement,
+    type: NotificationType,
+    title: string,
+    message: string,
+    profile?: BookingProfile | null
+  ): Promise<NotificationItem | null> {
+    const settings = this.getSettings();
+    const channels: NotificationItem['channels'] = [];
+    if (settings.desktopEnabled) channels.push('desktop');
+    if (settings.emailEnabled) channels.push('email');
+    if (settings.telegramEnabled) channels.push('telegram');
+    if (channels.length === 0) channels.push('desktop');
+
+    const item = this.createIfNew({
+      releaseId: release.id,
+      profileId: profile?.id || null,
+      type,
+      title,
+      message,
+      channels,
+      scheduledFor: nowIstIso(),
+      dedupKey: `${release.id}:${type}:${release.contentHash}`,
+    });
+
+    if (item) {
+      await this.dispatch(item, profile);
+    }
+    return item;
+  }
+
+  async processDueNotifications(profile?: BookingProfile | null): Promise<NotificationItem[]> {
+    const now = new Date().toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM notifications
+         WHERE sent_at IS NULL
+           AND action_status != 'skipped'
+           AND scheduled_for <= ?
+           AND (snooze_until IS NULL OR snooze_until <= ?)
+         ORDER BY scheduled_for ASC`
+      )
+      .all(now, now) as Record<string, unknown>[];
+
+    const dispatched: NotificationItem[] = [];
+    for (const row of rows) {
+      const item = this.mapRow(row);
+      await this.dispatch(item, profile);
+      dispatched.push(item);
+    }
+    return dispatched;
+  }
+
+  listNotifications(limit: number = 50): NotificationItem[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM notifications ORDER BY scheduled_for DESC, created_at DESC LIMIT ?`)
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapRow(r));
+  }
+
+  handleAction(id: string, action: 'confirm' | 'remind_later' | 'skip', snoozeMinutes: number = 60): NotificationItem | null {
+    const statusMap: Record<typeof action, NotificationActionStatus> = {
+      confirm: 'confirmed',
+      remind_later: 'remind_later',
+      skip: 'skipped',
+    };
+    const snoozeUntil =
+      action === 'remind_later'
+        ? new Date(Date.now() + snoozeMinutes * 60 * 1000).toISOString()
+        : null;
+
+    this.db
+      .prepare(`UPDATE notifications SET action_status = ?, snooze_until = ? WHERE id = ?`)
+      .run(statusMap[action], snoozeUntil, id);
+
+    const row = this.db.prepare(`SELECT * FROM notifications WHERE id = ?`).get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapRow(row) : null;
+  }
+
+  private createIfNew(input: {
+    releaseId: string;
+    profileId: string | null;
+    type: NotificationType;
+    title: string;
+    message: string;
+    channels: NotificationItem['channels'];
+    scheduledFor: string;
+    dedupKey: string;
+  }): NotificationItem | null {
+    const existing = this.db
+      .prepare(`SELECT id FROM notifications WHERE dedup_key = ?`)
+      .get(input.dedupKey);
+    if (existing) return null;
+
+    const now = nowIstIso();
+    const id = crypto.randomUUID();
+
+    this.db
+      .prepare(
+        `INSERT INTO notifications (
+          id, release_id, profile_id, type, title, message, channels_json, action_status, scheduled_for, dedup_key, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.releaseId,
+        input.profileId,
+        input.type,
+        input.title,
+        input.message,
+        JSON.stringify(input.channels),
+        input.scheduledFor,
+        input.dedupKey,
+        now
+      );
+
+    return this.mapRow(
+      this.db.prepare(`SELECT * FROM notifications WHERE id = ?`).get(id) as Record<string, unknown>
+    );
+  }
+
+  private async dispatch(item: NotificationItem, profile?: BookingProfile | null): Promise<void> {
+    const sentAt = nowIstIso();
+    this.db.prepare(`UPDATE notifications SET sent_at = ? WHERE id = ?`).run(sentAt, item.id);
+    item.sentAt = sentAt;
+
+    if (item.channels.includes('desktop')) {
+      for (const listener of this.listeners) {
+        try {
+          listener(item);
+        } catch {
+          // Ignore broken SSE client
+        }
+      }
+    }
+
+    if (item.channels.includes('email')) {
+      await this.sendEmail(item, profile?.contactEmail || config.smtp.to);
+    }
+
+    if (item.channels.includes('telegram')) {
+      await this.sendTelegram(item, profile?.telegramChatId || config.telegram.chatId);
+    }
+  }
+
+  private async sendEmail(item: NotificationItem, to?: string): Promise<void> {
+    if (!config.smtp.host || !to) return;
+    try {
+      const transporter = nodemailer.createTransport({
+        host: config.smtp.host,
+        port: config.smtp.port,
+        secure: config.smtp.secure,
+        auth: config.smtp.user ? { user: config.smtp.user, pass: config.smtp.pass } : undefined,
+      });
+      await transporter.sendMail({
+        from: config.smtp.from,
+        to,
+        subject: item.title,
+        text: item.message,
+      });
+      logger.info(`Sent email notification for ${item.type}`);
+    } catch (err) {
+      logger.warn('Email notification failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  private async sendTelegram(item: NotificationItem, chatId?: string): Promise<void> {
+    if (!config.telegram.botToken || !chatId) return;
+    try {
+      const url = `https://api.telegram.org/bot${config.telegram.botToken}/sendMessage`;
+      await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: `*${item.title}*\n\n${item.message}`,
+          parse_mode: 'Markdown',
+        }),
+      });
+      logger.info(`Sent Telegram notification for ${item.type}`);
+    } catch (err) {
+      logger.warn('Telegram notification failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  private mapRow(r: Record<string, unknown>): NotificationItem {
+    return {
+      id: String(r.id),
+      releaseId: String(r.release_id),
+      profileId: r.profile_id ? String(r.profile_id) : null,
+      type: r.type as NotificationType,
+      title: String(r.title),
+      message: String(r.message),
+      channels: JSON.parse(String(r.channels_json)),
+      actionStatus: r.action_status as NotificationActionStatus,
+      scheduledFor: String(r.scheduled_for),
+      sentAt: r.sent_at ? String(r.sent_at) : null,
+      snoozeUntil: r.snooze_until ? String(r.snooze_until) : null,
+      dedupKey: String(r.dedup_key),
+      createdAt: String(r.created_at),
+    };
+  }
+}

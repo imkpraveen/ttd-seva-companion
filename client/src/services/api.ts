@@ -1,0 +1,119 @@
+import {
+  BookingProfile,
+  BookingRecord,
+  GuidedBookingSession,
+  NotificationItem,
+  NotificationSettings,
+  ReleaseAnnouncement,
+  SourceCheckStatus,
+  TTDServiceItem,
+  WorkerHealth,
+} from '../types/domain';
+
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const resp = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
+    ...options,
+  });
+  if (!resp.ok) {
+    const body = await resp.json().catch(() => ({}));
+    throw new Error(body.error || `Request failed (${resp.status})`);
+  }
+  return resp.json() as Promise<T>;
+}
+
+export const api = {
+  getHealth: () => request<{ ok: boolean; timezone: string; worker: WorkerHealth }>('/api/health'),
+  getServices: () => request<TTDServiceItem[]>('/api/services'),
+  toggleService: (id: string, enabled: boolean) =>
+    request<TTDServiceItem>(`/api/services/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  getReleases: (params?: { category?: string; status?: string; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set('category', params.category);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.search) qs.set('search', params.search);
+    return request<ReleaseAnnouncement[]>(`/api/releases?${qs.toString()}`);
+  },
+  checkReleasesNow: () =>
+    request<{ newAnnouncements: ReleaseAnnouncement[]; changedAnnouncements: ReleaseAnnouncement[]; worker: WorkerHealth }>(
+      '/api/releases/check',
+      { method: 'POST' }
+    ),
+  ingestAnnouncement: (payload: { title: string; rawText: string; sourceUrl?: string; isOfficial?: boolean }) =>
+    request<{ status: string; announcement?: ReleaseAnnouncement }>('/api/releases/ingest', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getSources: () => request<SourceCheckStatus[]>('/api/sources'),
+
+  getProfiles: () => request<BookingProfile[]>('/api/profiles'),
+  saveProfile: (profile: Partial<BookingProfile> & { profileName: string; consentGiven: boolean }) =>
+    request<BookingProfile>('/api/profiles', {
+      method: 'POST',
+      body: JSON.stringify(profile),
+    }),
+  deleteProfile: (id: string) => request<{ deleted: boolean }>(`/api/profiles/${id}`, { method: 'DELETE' }),
+
+  getNotifications: () => request<NotificationItem[]>('/api/notifications'),
+  scheduleReminder: (releaseId: string) =>
+    request<{ created: NotificationItem[] }>(`/api/notifications/schedule/${releaseId}`, { method: 'POST' }),
+  actOnNotification: (id: string, action: 'confirm' | 'remind_later' | 'skip', snoozeMinutes?: number) =>
+    request<NotificationItem>(`/api/notifications/${id}/action`, {
+      method: 'POST',
+      body: JSON.stringify({ action, snoozeMinutes }),
+    }),
+  getNotificationSettings: () => request<NotificationSettings>('/api/settings/notifications'),
+  updateNotificationSettings: (patch: Partial<NotificationSettings>) =>
+    request<NotificationSettings>('/api/settings/notifications', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+
+  startGuidedBooking: (payload: {
+    releaseId?: string;
+    serviceId: string;
+    serviceName: string;
+    officialUrl?: string;
+    preferredDate?: string;
+    launchBrowser?: boolean;
+  }) =>
+    request<{ session: GuidedBookingSession; booking: BookingRecord }>('/api/assistant/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  advanceGuidedStep: (
+    sessionId: string,
+    action: 'mark_auth_done' | 'mark_slot_selected' | 'approve_summary' | 'mark_payment_opened' | 'close'
+  ) =>
+    request<GuidedBookingSession>(`/api/assistant/${sessionId}/step`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
+
+  getBookings: () => request<BookingRecord[]>('/api/bookings'),
+  updateBooking: (id: string, patch: Partial<BookingRecord>) =>
+    request<BookingRecord>(`/api/bookings/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  askAgent: (query: string) =>
+    request<{
+      reply: string;
+      intent: string;
+      suggestedAction?: {
+        type: string;
+        serviceId?: string;
+        releaseId?: string;
+        preferredDate?: string;
+      };
+    }>('/api/agent/query', {
+      method: 'POST',
+      body: JSON.stringify({ query }),
+    }),
+};

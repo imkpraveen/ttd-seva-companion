@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/main.tsx","./src/components/AgentBar.tsx","./src/components/BookingAssistantDialog.tsx","./src/components/ReleaseCalendarView.tsx","./src/services/api.ts","./src/theme/m3Theme.ts","./src/types/domain.ts"],"version":"5.9.3"}
