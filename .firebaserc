@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "subtle-ellipse-ntpdm",
+    "production": "subtle-ellipse-ntpdm"
+  }
+}

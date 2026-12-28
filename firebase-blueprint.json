@@ -1,0 +1,77 @@
+{
+  "entities": {
+    "BookingProfile": {
+      "title": "Booking Profile",
+      "description": "User TTD booking preferences (no passwords, Aadhaar, OTPs, or card details)",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "profileName": { "type": "string", "maxLength": 100 },
+        "isDefault": { "type": "boolean" },
+        "consentGiven": { "type": "boolean" },
+        "preferredDarshanTypes": { "type": "array", "maxItems": 20 },
+        "preferredSevas": { "type": "array", "maxItems": 20 },
+        "preferredDates": { "type": "array", "maxItems": 20 },
+        "preferredTimeSlots": { "type": "array", "maxItems": 10 },
+        "pilgrimCount": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "preferredReportingLocation": { "type": "string", "maxLength": 120 },
+        "accommodationPreference": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "profileName", "isDefault", "consentGiven", "pilgrimCount", "createdAt", "updatedAt"]
+    },
+    "BookingRecord": {
+      "title": "Booking Record",
+      "description": "Tracked TTD booking attempt or confirmed ticket reference",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "serviceId": { "type": "string", "maxLength": 80 },
+        "serviceName": { "type": "string", "maxLength": 120 },
+        "bookingReference": { "type": "string", "maxLength": 80 },
+        "darshanOrSevaDate": { "type": "string", "maxLength": 40 },
+        "reportingTime": { "type": "string", "maxLength": 60 },
+        "reportingLocation": { "type": "string", "maxLength": 120 },
+        "pilgrimCount": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "status": { "type": "string", "maxLength": 30 },
+        "paymentStatus": { "type": "string", "maxLength": 30 },
+        "officialUrl": { "type": "string", "maxLength": 500 },
+        "confirmationNotes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "serviceId", "serviceName", "darshanOrSevaDate", "pilgrimCount", "status", "paymentStatus", "officialUrl", "createdAt", "updatedAt"]
+    },
+    "NotificationSettings": {
+      "title": "Notification Settings",
+      "description": "Per-user reminder preferences",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "oneDayReminder": { "type": "boolean" },
+        "thirtyMinReminder": { "type": "boolean" },
+        "releaseLiveAlert": { "type": "boolean" },
+        "desktopEnabled": { "type": "boolean" },
+        "emailEnabled": { "type": "boolean" },
+        "telegramEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "oneDayReminder", "thirtyMinReminder", "releaseLiveAlert", "desktopEnabled", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/profiles/{profileId}": {
+      "schema": "BookingProfile",
+      "description": "User booking preference profiles"
+    },
+    "/bookings/{bookingId}": {
+      "schema": "BookingRecord",
+      "description": "User TTD booking records and payment verification state"
+    },
+    "/notificationSettings/{userId}": {
+      "schema": "NotificationSettings",
+      "description": "Per-user notification settings"
+    }
+  }
+}

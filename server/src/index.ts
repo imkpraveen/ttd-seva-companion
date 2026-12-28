@@ -6,6 +6,7 @@ import express from 'express';
 import cron from 'node-cron';
 import { config } from './config/env.js';
 import { getDatabase } from './db/database.js';
+import { DistributedLockManager } from './db/firestoreAdmin.js';
 import { AgentService } from './modules/AgentService.js';
 import { AnnouncementMonitor } from './modules/AnnouncementMonitor.js';
 import { BookingAssistant } from './modules/BookingAssistant.js';
@@ -21,8 +22,9 @@ process.env.TZ = config.timezone;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-export function createApp() {
-  const db = getDatabase();
+export function createApp(customDbPath?: string) {
+  const db = getDatabase(customDbPath);
+  const lockManager = new DistributedLockManager(db);
   const services = new ServiceCatalogueManager(db);
   const sources = new SourceVerificationManager(db);
   const preferences = new UserPreferenceManager(db);
@@ -38,7 +40,7 @@ export function createApp() {
         event.release,
         'schedule_changed',
         `Schedule Changed – ${event.release.serviceName}`,
-        `${event.release.changeNote || 'TTD updated the release schedule.'} New time: ${event.release.releaseDate} ${event.release.releaseTime} IST.`,
+        `${event.release.changeNote || 'TTD updated the release schedule.'} New time: ${event.release.releaseDate || 'TBD'} ${event.release.releaseTime || ''} IST.`,
         profile
       );
     } else if (event.release.confirmationStatus === 'confirmed') {
@@ -67,9 +69,9 @@ export function createApp() {
     assistant,
     sources,
     agent,
+    lockManager,
   }));
 
-  // Serve built React frontend in production
   const clientDist = path.resolve(__dirname, '../../client/dist');
   if (fs.existsSync(clientDist)) {
     app.use(express.static(clientDist));
@@ -78,7 +80,7 @@ export function createApp() {
     });
   }
 
-  return { app, monitor, notifications, preferences };
+  return { app, monitor, notifications, preferences, lockManager };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -86,33 +88,36 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   const { app, monitor, notifications, preferences } = createApp();
 
-  // Polite scheduled monitoring every 30-60 minutes (default: 45 min)
-  const intervalMin = config.monitorIntervalMinutes;
-  const cronExpr = `*/${intervalMin} * * * *`;
-  const nextRun = new Date(Date.now() + intervalMin * 60 * 1000).toISOString();
-  monitor.setNextRunAt(nextRun);
+  // Only run in-process cron in single-machine local dev when explicitly enabled.
+  // In Cloud Run production, Cloud Scheduler invokes /api/internal/monitor/run or worker.ts.
+  if (config.enableLocalCron) {
+    const intervalMin = config.monitorIntervalMinutes;
+    const cronExpr = `*/${intervalMin} * * * *`;
+    monitor.setNextRunAt(new Date(Date.now() + intervalMin * 60 * 1000).toISOString());
 
-  cron.schedule(
-    cronExpr,
-    async () => {
-      logger.info('Running scheduled TTD announcement check');
-      await monitor.runCheck();
-      monitor.setNextRunAt(new Date(Date.now() + intervalMin * 60 * 1000).toISOString());
-    },
-    { timezone: config.timezone }
-  );
+    cron.schedule(
+      cronExpr,
+      async () => {
+        logger.info('Running local scheduled TTD announcement check');
+        await monitor.runCheck();
+        monitor.setNextRunAt(new Date(Date.now() + intervalMin * 60 * 1000).toISOString());
+      },
+      { timezone: config.timezone }
+    );
 
-  // Check due reminders every minute
-  cron.schedule(
-    '* * * * *',
-    async () => {
-      const profile = preferences.getDefaultProfile();
-      await notifications.processDueNotifications(profile);
-    },
-    { timezone: config.timezone }
-  );
+    cron.schedule(
+      '* * * * *',
+      async () => {
+        const profile = preferences.getDefaultProfile();
+        await notifications.processDueNotifications(profile);
+      },
+      { timezone: config.timezone }
+    );
+  }
 
   app.listen(config.port, config.host, () => {
-    logger.info(`TTD Seva Companion server listening on http://${config.host}:${config.port} (TZ=${config.timezone})`);
+    logger.info(
+      `TTD Seva Companion web server listening on http://${config.host}:${config.port} (env=${config.nodeEnv}, TZ=${config.timezone})`
+    );
   });
 }

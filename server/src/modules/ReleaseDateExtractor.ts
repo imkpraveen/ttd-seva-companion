@@ -1,6 +1,6 @@
 import { config } from '../config/env.js';
 import { ConfirmationStatus } from '../types/domain.js';
-import { buildIstTimestamp, toIstDateString } from '../utils/timezone.js';
+import { buildIstTimestamp } from '../utils/timezone.js';
 import { ttdServiceClassifier } from './TTDServiceClassifier.js';
 
 export interface ExtractedReleaseInfo {
@@ -9,14 +9,15 @@ export interface ExtractedReleaseInfo {
   category: string;
   language: 'en' | 'te' | 'bilingual';
   bookingMonth: string;
-  releaseDate: string; // YYYY-MM-DD
-  releaseTime: string; // HH:mm
-  releaseTimestampIst: string;
+  releaseDate: string | null;
+  releaseTime: string | null;
+  releaseTimestampIst: string | null;
   registrationDeadline?: string | null;
   paymentDeadline?: string | null;
   officialBookingUrl: string;
   confirmationStatus: ConfirmationStatus;
   confidenceScore: number;
+  verificationNote?: string | null;
 }
 
 const MONTH_MAP: Record<string, string> = {
@@ -52,7 +53,6 @@ export class ReleaseDateExtractor {
       return null;
     }
 
-    // Optional LLM enhancement when API key is configured
     if (config.openaiApiKey) {
       try {
         const llmResult = await this.extractWithLlm(combined, sourceUrl);
@@ -81,30 +81,48 @@ export class ReleaseDateExtractor {
   ): ExtractedReleaseInfo {
     const nowYear = new Date().getFullYear();
 
-    // 1. Extract explicit date (DD-MM-YYYY, DD/MM/YYYY, Month DD, YYYY, DD Month YYYY)
-    const releaseDate = this.parseDate(text, nowYear) || toIstDateString();
+    // Never invent a release date if none is present in the announcement
+    const releaseDate = this.parseDate(text, nowYear);
+    const parsedTime = this.parseTime(text);
+    const releaseTime = parsedTime || (releaseDate ? '10:00' : null);
 
-    // 2. Extract time (e.g. "10:00 AM", "10 AM", "15:00", "3:00 PM", "ఉదయం 10 గంటలకు")
-    const releaseTime = this.parseTime(text) || '10:00';
-
-    // 3. Extract booking month (e.g., "for February 2027", "ఫిబ్రవరి నెల")
     const bookingMonth = this.parseBookingMonth(text, releaseDate);
+    const registrationDeadline = this.parseDeadline(
+      text,
+      /(?:registration|last\s*date|నమోదు\s*చివరి\s*తేదీ)[^\n.]{0,60}/i,
+      nowYear
+    );
+    const paymentDeadline = this.parseDeadline(
+      text,
+      /(?:payment|రుసుము\s*చెల్లింపు)[^\n.]{0,60}/i,
+      nowYear
+    );
 
-    // 4. Registration & payment deadlines
-    const registrationDeadline = this.parseDeadline(text, /(?:registration|last\s*date|నమోదు\s*చివరి\s*తేదీ)[^\n.]{0,60}/i, nowYear);
-    const paymentDeadline = this.parseDeadline(text, /(?:payment|రుసుము\s*చెల్లింపు)[^\n.]{0,60}/i, nowYear);
-
-    // 5. Official booking URL
     const urlMatch = text.match(/https?:\/\/ttdevasthanams\.ap\.gov\.in[^\s)"']*/i);
     const officialBookingUrl = urlMatch ? urlMatch[0] : 'https://ttdevasthanams.ap.gov.in/';
 
-    // 6. Distinguish confirmed vs tentative
-    const hasExplicitDateAndTime = Boolean(this.parseDate(text, nowYear) && this.parseTime(text));
     const isPredictedCue = /\b(?:expected|tentative|likely|estimated|predicted|probable)\b/i.test(text);
-    const confirmationStatus: ConfirmationStatus =
-      isOfficialPressRelease && hasExplicitDateAndTime && !isPredictedCue ? 'confirmed' : 'tentative';
 
-    const confidenceScore = confirmationStatus === 'confirmed' ? 0.92 : 0.65;
+    let confirmationStatus: ConfirmationStatus;
+    let confidenceScore: number;
+    let verificationNote: string | null = null;
+
+    if (!releaseDate) {
+      confirmationStatus = 'needs_verification';
+      confidenceScore = 0.4;
+      verificationNote = 'No explicit release date found in announcement; requires human verification.';
+    } else if (isPredictedCue || !isOfficialPressRelease) {
+      confirmationStatus = 'tentative';
+      confidenceScore = 0.6;
+      verificationNote = 'Tentative estimate; awaiting official TTD confirmation.';
+    } else if (!parsedTime) {
+      confirmationStatus = 'needs_verification';
+      confidenceScore = 0.72;
+      verificationNote = 'Release date found, but exact IST release time was not specified; verify before relying on reminders.';
+    } else {
+      confirmationStatus = 'confirmed';
+      confidenceScore = 0.94;
+    }
 
     return {
       serviceId: classification.serviceId,
@@ -114,21 +132,20 @@ export class ReleaseDateExtractor {
       bookingMonth,
       releaseDate,
       releaseTime,
-      releaseTimestampIst: buildIstTimestamp(releaseDate, releaseTime),
+      releaseTimestampIst: releaseDate && releaseTime ? buildIstTimestamp(releaseDate, releaseTime) : null,
       registrationDeadline,
       paymentDeadline,
       officialBookingUrl,
       confirmationStatus,
       confidenceScore,
+      verificationNote,
     };
   }
 
   private parseDate(text: string, fallbackYear: number): string | null {
-    // Pattern 1: YYYY-MM-DD
     const iso = text.match(/\b(20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/);
     if (iso) return iso[0];
 
-    // Pattern 2: DD-MM-YYYY or DD/MM/YYYY or DD.MM.YYYY
     const dmy = text.match(/\b(0?[1-9]|[12]\d|3[01])[-/.](0?[1-9]|1[0-2])[-/.](20\d{2})\b/);
     if (dmy) {
       const dd = dmy[1].padStart(2, '0');
@@ -136,7 +153,6 @@ export class ReleaseDateExtractor {
       return `${dmy[3]}-${mm}-${dd}`;
     }
 
-    // Pattern 3: Month DD, YYYY or DD Month YYYY (English or Telugu)
     const monthKeys = Object.keys(MONTH_MAP).join('|');
     const mdyRegex = new RegExp(`(${monthKeys})\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(20\\d{2}))?`, 'i');
     const mdy = text.match(mdyRegex);
@@ -160,7 +176,6 @@ export class ReleaseDateExtractor {
   }
 
   private parseTime(text: string): string | null {
-    // English AM/PM: "10:00 AM", "10 AM", "3.00 PM"
     const enTime = text.match(/\b(\d{1,2})(?:[:.](\d{2}))?\s*(AM|PM|a\.m\.|p\.m\.)\b/i);
     if (enTime) {
       let hour = Number(enTime[1]);
@@ -171,7 +186,6 @@ export class ReleaseDateExtractor {
       return `${String(hour).padStart(2, '0')}:${min}`;
     }
 
-    // Telugu time cues: "ఉదయం 10 గంటలకు" or "సాయంత్రం 3 గంటలకు"
     const teTime = text.match(/(ఉదయం|మధ్యాహ్నం|సాయంత్రం)\s*(\d{1,2})(?::(\d{2}))?\s*గంట/);
     if (teTime) {
       let hour = Number(teTime[2]);
@@ -185,26 +199,19 @@ export class ReleaseDateExtractor {
     return null;
   }
 
-  private parseBookingMonth(text: string, releaseDate: string): string {
+  private parseBookingMonth(text: string, releaseDate: string | null): string {
     const monthKeys = Object.keys(MONTH_MAP).join('|');
     const targetRegex = new RegExp(`(?:for|quota\\s+of|month\\s+of|నెల)\\s+(${monthKeys})(?:\\s+(20\\d{2}))?`, 'i');
     const match = text.match(targetRegex);
     if (match) {
       const mm = MONTH_MAP[match[1].toLowerCase()];
       const idx = Number(mm) - 1;
-      const year = match[2] || releaseDate.slice(0, 4);
+      const year = match[2] || (releaseDate ? releaseDate.slice(0, 4) : String(new Date().getFullYear()));
       if (idx >= 0 && idx < 12) {
         return `${MONTH_NAMES[idx]} ${year}`;
       }
     }
-
-    // Fallback: 2 months after releaseDate
-    const d = new Date(releaseDate);
-    if (!Number.isNaN(d.getTime())) {
-      d.setMonth(d.getMonth() + 2);
-      return `${MONTH_NAMES[d.getMonth()]} ${d.getFullYear()}`;
-    }
-    return 'Upcoming Quota';
+    return 'Unspecified Quota';
   }
 
   private parseDeadline(text: string, cueRegex: RegExp, fallbackYear: number): string | null {
@@ -228,7 +235,7 @@ export class ReleaseDateExtractor {
           {
             role: 'system',
             content:
-              'Extract TTD ticket release metadata from English or Telugu text. Return JSON with keys: bookingMonth, releaseDate (YYYY-MM-DD), releaseTime (HH:mm 24h IST), registrationDeadline (YYYY-MM-DD or null), paymentDeadline (YYYY-MM-DD or null), officialBookingUrl, confirmationStatus ("confirmed" or "tentative"), confidenceScore (0-1).',
+              'Extract TTD ticket release metadata from English or Telugu text. Never invent dates. If releaseDate is missing, return null and confirmationStatus="needs_verification". Return JSON with keys: bookingMonth, releaseDate (YYYY-MM-DD or null), releaseTime (HH:mm 24h IST or null), registrationDeadline, paymentDeadline, officialBookingUrl, confirmationStatus ("confirmed"|"tentative"|"needs_verification"), confidenceScore (0-1).',
           },
           { role: 'user', content: `Source: ${sourceUrl}\n\n${text.slice(0, 3000)}` },
         ],
@@ -239,21 +246,28 @@ export class ReleaseDateExtractor {
     const content = data.choices?.[0]?.message?.content;
     if (!content) return null;
     const parsed = JSON.parse(content) as Partial<ExtractedReleaseInfo>;
-    if (!parsed.releaseDate || !parsed.releaseTime) return null;
+    const releaseDate = parsed.releaseDate || null;
+    const releaseTime = parsed.releaseTime || null;
     return {
       serviceId: '',
       serviceName: '',
       category: '',
       language: 'en',
-      bookingMonth: parsed.bookingMonth || 'Upcoming',
-      releaseDate: parsed.releaseDate,
-      releaseTime: parsed.releaseTime,
-      releaseTimestampIst: buildIstTimestamp(parsed.releaseDate, parsed.releaseTime),
+      bookingMonth: parsed.bookingMonth || 'Unspecified Quota',
+      releaseDate,
+      releaseTime,
+      releaseTimestampIst: releaseDate && releaseTime ? buildIstTimestamp(releaseDate, releaseTime) : null,
       registrationDeadline: parsed.registrationDeadline || null,
       paymentDeadline: parsed.paymentDeadline || null,
       officialBookingUrl: parsed.officialBookingUrl || 'https://ttdevasthanams.ap.gov.in/',
-      confirmationStatus: parsed.confirmationStatus === 'confirmed' ? 'confirmed' : 'tentative',
-      confidenceScore: parsed.confidenceScore ?? 0.85,
+      confirmationStatus: !releaseDate
+        ? 'needs_verification'
+        : parsed.confirmationStatus === 'confirmed'
+          ? 'confirmed'
+          : parsed.confirmationStatus === 'needs_verification'
+            ? 'needs_verification'
+            : 'tentative',
+      confidenceScore: parsed.confidenceScore ?? (releaseDate ? 0.85 : 0.4),
     };
   }
 }

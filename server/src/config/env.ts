@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -6,10 +7,39 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
+function loadFirebaseConfig(): { projectId?: string; firestoreDatabaseId?: string } {
+  const candidates = [
+    path.resolve(__dirname, '../../../firebase-applet-config.json'),
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      try {
+        return JSON.parse(fs.readFileSync(p, 'utf8'));
+      } catch {
+        return {};
+      }
+    }
+  }
+  return {};
+}
+
+const fbConfig = loadFirebaseConfig();
+const nodeEnv = process.env.NODE_ENV || 'development';
+const isProduction = nodeEnv === 'production';
+
 export const config = {
-  port: Number(process.env.PORT || 3001),
-  host: process.env.HOST || '127.0.0.1',
+  nodeEnv,
+  isProduction,
+  port: Number(process.env.PORT || 8080),
+  host: process.env.HOST || '0.0.0.0',
   timezone: 'Asia/Kolkata',
+  firebaseProjectId: process.env.GOOGLE_CLOUD_PROJECT || fbConfig.projectId || '',
+  firestoreDatabaseId: process.env.FIRESTORE_DATABASE_ID || fbConfig.firestoreDatabaseId || 'ttd-seva-db',
+  useFirestore: process.env.USE_FIRESTORE === 'true' || (isProduction && Boolean(fbConfig.projectId)),
+  allowLocalDevAuthBypass: !isProduction && process.env.ALLOW_LOCAL_DEV_BYPASS !== 'false',
+  enableLocalCron: !isProduction && process.env.ENABLE_LOCAL_CRON === 'true',
+  schedulerSecret: process.env.SCHEDULER_SECRET || '',
   dbPath: process.env.DB_PATH
     ? path.resolve(process.env.DB_PATH)
     : path.resolve(__dirname, '../../data/ttd-companion.db'),

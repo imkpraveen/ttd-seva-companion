@@ -1,5 +1,8 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
+import { DistributedLockManager } from '../db/firestoreAdmin.js';
+import { requireFirebaseAuth, requireSchedulerAuth } from '../middleware/auth.js';
 import { AgentService } from '../modules/AgentService.js';
 import { AnnouncementMonitor } from '../modules/AnnouncementMonitor.js';
 import { BookingAssistant } from '../modules/BookingAssistant.js';
@@ -7,6 +10,7 @@ import { BookingHistoryManager } from '../modules/BookingHistoryManager.js';
 import { NotificationManager } from '../modules/NotificationManager.js';
 import { ServiceCatalogueManager } from '../modules/serviceCatalogue.js';
 import { SourceVerificationManager } from '../modules/SourceVerificationManager.js';
+import { TTD_KNOWLEDGE_BASE } from '../modules/TTDKnowledgeBase.js';
 import { UserPreferenceManager } from '../modules/UserPreferenceManager.js';
 import { logger } from '../utils/logger.js';
 
@@ -19,6 +23,7 @@ export interface AppModules {
   assistant: BookingAssistant;
   sources: SourceVerificationManager;
   agent: AgentService;
+  lockManager?: DistributedLockManager;
 }
 
 export function createApiRouter(modules: AppModules): Router {
@@ -32,19 +37,49 @@ export function createApiRouter(modules: AppModules): Router {
     });
   });
 
+  // Knowledge Centre
+  router.get('/knowledge', (_req, res) => {
+    res.json(TTD_KNOWLEDGE_BASE);
+  });
+
+  // Internal Cloud Scheduler / Cloud Run Job trigger with distributed lock
+  router.post('/internal/monitor/run', requireSchedulerAuth, async (_req, res) => {
+    const ownerId = `scheduler-${crypto.randomUUID().slice(0, 8)}`;
+    if (modules.lockManager) {
+      const acquired = await modules.lockManager.acquire('ttd-monitor-job', ownerId, 300);
+      if (!acquired) {
+        res.status(202).json({ skipped: true, reason: 'Monitor job already running on another instance' });
+        return;
+      }
+    }
+    try {
+      const result = await modules.monitor.runCheck();
+      const defaultProfile = modules.preferences.getDefaultProfile();
+      for (const r of [...result.newAnnouncements, ...result.changedAnnouncements]) {
+        modules.notifications.scheduleRemindersForRelease(r, defaultProfile);
+      }
+      const dispatched = await modules.notifications.processDueNotifications(defaultProfile);
+      res.json({ ...result, dispatchedCount: dispatched.length, worker: modules.monitor.getHealth() });
+    } finally {
+      if (modules.lockManager) {
+        await modules.lockManager.release('ttd-monitor-job', ownerId);
+      }
+    }
+  });
+
   // Services Catalogue
   router.get('/services', (_req, res) => {
     res.json(modules.services.listServices());
   });
 
-  router.patch('/services/:id', (req, res) => {
+  router.patch('/services/:id', requireFirebaseAuth, (req, res) => {
     const schema = z.object({ enabled: z.boolean() });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.flatten() });
       return;
     }
-    const updated = modules.services.toggleService(req.params.id, parsed.data.enabled);
+    const updated = modules.services.toggleService(String(req.params.id), parsed.data.enabled);
     if (!updated) {
       res.status(404).json({ error: 'Service not found' });
       return;
@@ -65,6 +100,28 @@ export function createApiRouter(modules: AppModules): Router {
     res.json(modules.monitor.getReleaseHistory(releaseId));
   });
 
+  router.post('/releases/:id/verify', requireFirebaseAuth, (req, res) => {
+    const schema = z.object({
+      releaseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      releaseTime: z.string().regex(/^\d{2}:\d{2}$/),
+      bookingMonth: z.string().optional(),
+      confirmationStatus: z.enum(['confirmed', 'tentative']).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const updated = modules.monitor.verifyAnnouncement(String(req.params.id), parsed.data);
+    if (!updated) {
+      res.status(404).json({ error: 'Announcement not found' });
+      return;
+    }
+    const defaultProfile = modules.preferences.getDefaultProfile();
+    modules.notifications.scheduleRemindersForRelease(updated, defaultProfile);
+    res.json(updated);
+  });
+
   router.post('/releases/check', async (_req, res) => {
     try {
       const result = await modules.monitor.runCheck();
@@ -82,7 +139,7 @@ export function createApiRouter(modules: AppModules): Router {
     }
   });
 
-  router.post('/releases/ingest', async (req, res) => {
+  router.post('/releases/ingest', requireFirebaseAuth, async (req, res) => {
     const schema = z.object({
       title: z.string().min(3),
       rawText: z.string().min(10),
@@ -109,11 +166,11 @@ export function createApiRouter(modules: AppModules): Router {
   });
 
   // Profiles & Preferences (Encrypted local storage)
-  router.get('/profiles', (_req, res) => {
+  router.get('/profiles', requireFirebaseAuth, (_req, res) => {
     res.json(modules.preferences.listProfiles());
   });
 
-  router.post('/profiles', (req, res) => {
+  router.post('/profiles', requireFirebaseAuth, (req, res) => {
     const schema = z.object({
       id: z.string().optional(),
       profileName: z.string().min(1),

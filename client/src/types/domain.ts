@@ -6,7 +6,7 @@ export type ServiceCategory =
   | 'festival'
   | 'edip';
 
-export type ConfirmationStatus = 'confirmed' | 'tentative' | 'changed' | 'expired';
+export type ConfirmationStatus = 'confirmed' | 'tentative' | 'changed' | 'needs_verification' | 'expired';
 
 export interface TTDServiceItem {
   id: string;
@@ -29,9 +29,9 @@ export interface ReleaseAnnouncement {
   rawText: string;
   language: 'en' | 'te' | 'bilingual';
   bookingMonth: string;
-  releaseDate: string;
-  releaseTime: string;
-  releaseTimestampIst: string;
+  releaseDate: string | null;
+  releaseTime: string | null;
+  releaseTimestampIst: string | null;
   registrationDeadline?: string | null;
   paymentDeadline?: string | null;
   officialBookingUrl: string;

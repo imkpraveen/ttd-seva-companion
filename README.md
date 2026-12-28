@@ -1,56 +1,64 @@
-# TTD Seva Companion – AI Booking & Release Monitoring Agent
+# TTD Seva Companion – AI Devotee Assistance & Release Monitoring Platform
 
-A personal, privacy-first full-stack application that monitors official Tirumala Tirupati Devasthanams (TTD) announcements (`news.tirumala.org`, `tirumala.org`, `ttdevasthanams.ap.gov.in`), tracks Darshan, Arjitha Seva, Voluntary Seva, Accommodation, Festival, and e-DIP release dates in `Asia/Kolkata` (IST), sends proactive notifications, and assists with permitted guided booking steps.
+A production-quality, privacy-first full-stack platform that monitors official Tirumala Tirupati Devasthanams (TTD) announcements (`news.tirumala.org`, `tirumala.org`, `ttdevasthanams.ap.gov.in`), tracks Darshan, Arjitha Seva, Voluntary Srivari Seva, Accommodation, Festival, and e-DIP release dates in `Asia/Kolkata` (IST), provides a multilingual (English, Telugu, Tamil) tool-based AI assistant, and guides devotees through permitted booking preparation.
+
+- **Live Application:** https://ttd-seva-companion.cloud.run/
+- **Audit Report:** [AUDIT_REPORT.md](./AUDIT_REPORT.md)
+
+---
 
 ## Architecture
 
-- **Frontend (`client/`)**: React 19 + TypeScript + Material UI (Google Material Design 3 inspired theme).
-  - **Dashboard**: Upcoming TTD releases (`Confirmed` vs `Tentative`), Next Booking Reminder with `Confirm` / `Remind Later` / `Skip` actions, Today's Notifications, Booking Activity, and an interactive Natural-Language **Ask TTD Seva Companion** bar.
-  - **Release Calendar**: Monthly view of Darshan releases, Seva releases, registration deadlines, and payment deadlines.
-  - **My Preferences**: Multiple booking profiles stored locally with AES-256-GCM encryption and explicit user consent.
-  - **Booking History**: Confirmed bookings, pending payments, failed attempts, and manual payment verification.
-  - **Notification Settings**: 1-day reminders, 30-minute reminders, release-live alerts, Desktop (SSE + Web Notification), Email (SMTP), and Telegram toggles.
-  - **Source Verification**: Official source URLs, last checked timestamps, HTTP status, and configurable TTD Service Catalogue.
-- **Backend (`server/`)**: Node.js 22 + Express + TypeScript + SQLite (`node:sqlite`) + `node-cron` + `cheerio` + `playwright`.
-  - `AnnouncementMonitor`: Polite 30–60 minute interval polling with retry/backoff, SHA-256 deduplication, and `release_history` change detection.
-  - `TTDServiceClassifier` & `ReleaseDateExtractor`: English & Telugu announcement classification and IST date/time extraction (with optional OpenAI-compatible LLM enhancement).
-  - `NotificationManager`: Deduplicated 1-day, 30-min, and release-live alerts over Desktop SSE, SMTP Email, and Telegram.
-  - `UserPreferenceManager`: AES-256-GCM encrypted local storage with strict guardrails rejecting Aadhaar numbers, OTPs, passwords, and card numbers.
-  - `BookingAssistant`: Guided workflow & permitted Playwright navigation that always pauses for direct TTD login, explicit final approval, and user-controlled payment.
+- **Frontend (`client/`):** React 19 + TypeScript + Material UI (Google Material Design 3 — Warm Ivory, Deep Maroon `#6D1D2B`, Subtle Gold `#C59B27`, Light/Dark modes, mobile bottom navigation, collapsible desktop sidebar).
+  - 9 Views: **Dashboard**, **AI Assistant**, **Release Calendar**, **Booking Preparation**, **Booking History**, **Devotee Profiles**, **Notification Settings**, **TTD Knowledge Centre**, and **Pilgrimage Planner**.
+- **Backend (`server/`):** Node.js 22 + Express + TypeScript.
+  - **Stateless Cloud Run Web Service** (`server/src/index.ts`): Serves API + built React SPA without in-process cron in production.
+  - **Decoupled Monitor Worker** (`server/src/worker.ts`) & **Protected Scheduler Endpoint** (`POST /api/internal/monitor/run`): Uses `DistributedLockManager` (`monitor_locks` in Firestore / SQLite) so multiple Cloud Run instances never run duplicate monitoring jobs or send duplicate notifications.
+  - **Release Intelligence:** `TTDServiceClassifier`, `ReleaseDateExtractor` (never invents dates; flags ambiguous items as `needs_verification`), `AnnouncementMonitor`, and `SourceVerificationManager`.
+  - **Multilingual AI Orchestrator (`AgentService.ts`):** Tool-based orchestration across English, Telugu, and Tamil with official citations (`TTDKnowledgeBase.ts`) and honest unavailable fallbacks.
+  - **Security:** Firebase Auth (Google Sign-In) with ID token verification (`requireFirebaseAuth`), Firestore Security Rules (`firestore.rules`), AES-256-GCM local encryption for local dev, and strict rejection of Aadhaar, passwords, OTPs, and payment cards.
 
-## Running Locally
+---
 
-1. **Copy environment configuration**:
-   ```bash
-   cp .env.example .env
-   ```
-2. **Install dependencies**:
-   ```bash
-   npm install && npm --prefix server install && npm --prefix client install
-   ```
-3. **Run in development mode** (backend on `:3001`, frontend on `:5173`):
-   ```bash
-   npm run dev
-   ```
-4. **Run tests**:
-   ```bash
-   npm test
-   ```
-5. **Production build & single-port start**:
+## Running Locally (Development)
+
+```bash
+cp .env.example .env
+npm install && npm --prefix server install && npm --prefix client install
+npm run dev
+```
+- Enable `ENABLE_LOCAL_CRON=true` in `.env` if you want in-process 45-minute cron checks during local single-machine runs.
+- Run all unit & API integration tests:
+  ```bash
+  npm test
+  ```
+- Run Firestore security rules lint:
+  ```bash
+  npx eslint firestore.rules
+  ```
+
+---
+
+## Google Cloud Deployment
+
+1. **Build & Prune:**
    ```bash
    npm run build
-   npm start
+   npm --prefix server prune --omit=dev
    ```
-
-## Continuous Background Deployment
-
-To run continuously in the background on Linux (so 30–60 minute release monitoring and reminders run 24/7):
-
-1. Build both server and client: `npm run build`
-2. Run with **PM2** or **systemd**:
+2. **Deploy Security Rules to Firestore Enterprise (`ttd-seva-db`):**
    ```bash
-   # Using PM2
-   pm2 start server/dist/index.js --name ttd-seva-companion
-   pm2 save && pm2 startup
+   gcloud alpha firebase security-rules release "cloud.firestore/ttd-seva-db" \
+     --source=firestore.rules --project=<PROJECT_ID> --quiet
    ```
-   Or create a `systemd` unit (`/etc/systemd/system/ttd-seva-companion.service`) pointing `ExecStart=/usr/bin/node /path/to/ttd-seva-companion/server/dist/index.js` with `Environment=TZ=Asia/Kolkata`.
+3. **Deploy Stateless Web App to Cloud Run:**
+   ```bash
+   CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy ttd-seva-companion \
+     --project=<PROJECT_ID> --source . --no-build --base-image=nodejs22 --run-upload \
+     --region=asia-southeast1 --allow-unauthenticated \
+     --max=1 --no-cpu-boost \
+     --set-env-vars NODE_ENV=production,TZ=Asia/Kolkata,MONITOR_INTERVAL_MINUTES=45 \
+     --labels=managed-by=antigravity --quiet
+   ```
+4. **Scheduled Monitoring (Decoupled from Web Process):**
+   - Configure **Cloud Scheduler** (every 45 minutes, timezone `Asia/Kolkata`) to `POST https://ttd-seva-companion.cloud.run/api/internal/monitor/run` with `X-Scheduler-Secret` (stored in Secret Manager on billed projects, or `SCHEDULER_SECRET` env var), **or** run `node server/dist/worker.js` as a **Cloud Run Job**.

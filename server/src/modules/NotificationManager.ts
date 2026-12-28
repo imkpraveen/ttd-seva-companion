@@ -59,6 +59,9 @@ export class NotificationManager {
     release: ReleaseAnnouncement,
     profile?: BookingProfile | null
   ): NotificationItem[] {
+    if (!release.releaseTimestampIst || !release.releaseDate || !release.releaseTime) {
+      return [];
+    }
     const settings = this.getSettings();
     const created: NotificationItem[] = [];
     const channels: NotificationItem['channels'] = [];

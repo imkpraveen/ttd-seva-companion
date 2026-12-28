@@ -1,0 +1,124 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection /profiles/{profileId} -> ownerId: string, profileName: string (<=100), isDefault: bool, consentGiven: bool, preferredDarshanTypes: list (<=20), preferredSevas: list (<=20), preferredDates: list (<=20), preferredTimeSlots: list (<=10), pilgrimCount: int (1..10), preferredReportingLocation: string (<=120), accommodationPreference: string (<=120), createdAt: string (immutable), updatedAt: string
+// - Collection /bookings/{bookingId} -> ownerId: string, serviceId: string (<=80), serviceName: string (<=120), bookingReference: string (<=80, optional), darshanOrSevaDate: string (<=40), reportingTime: string (<=60, optional), reportingLocation: string (<=120, optional), pilgrimCount: int (1..10), status: enum, paymentStatus: enum, officialUrl: string (<=500), confirmationNotes: string (<=500, optional), createdAt: string (immutable), updatedAt: string
+// - Collection /notificationSettings/{userId} -> ownerId: string (== userId), oneDayReminder: bool, thirtyMinReminder: bool, releaseLiveAlert: bool, desktopEnabled: bool, emailEnabled: bool, telegramEnabled: bool, updatedAt: string
+// Access Matrix:
+// - /profiles/{profileId}: get/list/create/update/delete by owner only (ownerId == request.auth.uid)
+// - /bookings/{bookingId}: get/list/create/update/delete by owner only (ownerId == request.auth.uid)
+// - /notificationSettings/{userId}: get/create/update/delete by owner only (userId == request.auth.uid && ownerId == request.auth.uid)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidUrl(url) {
+      return url is string && url.size() <= 500 && url.matches("^https://.*");
+    }
+
+    function isValidProfile(data) {
+      return hasRequiredFields(['ownerId', 'profileName', 'isDefault', 'consentGiven', 'pilgrimCount', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields([
+          'ownerId', 'profileName', 'isDefault', 'consentGiven',
+          'preferredDarshanTypes', 'preferredSevas', 'preferredDates', 'preferredTimeSlots',
+          'pilgrimCount', 'preferredReportingLocation', 'accommodationPreference',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.profileName is string && data.profileName.size() >= 1 && data.profileName.size() <= 100
+        && data.isDefault is bool
+        && data.consentGiven is bool && data.consentGiven == true
+        && data.pilgrimCount is int && data.pilgrimCount >= 1 && data.pilgrimCount <= 10
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('preferredDarshanTypes' in data) || (data.preferredDarshanTypes is list && data.preferredDarshanTypes.size() <= 20))
+        && (!('preferredSevas' in data) || (data.preferredSevas is list && data.preferredSevas.size() <= 20))
+        && (!('preferredDates' in data) || (data.preferredDates is list && data.preferredDates.size() <= 20))
+        && (!('preferredTimeSlots' in data) || (data.preferredTimeSlots is list && data.preferredTimeSlots.size() <= 10))
+        && (!('preferredReportingLocation' in data) || (data.preferredReportingLocation is string && data.preferredReportingLocation.size() <= 120))
+        && (!('accommodationPreference' in data) || (data.accommodationPreference is string && data.accommodationPreference.size() <= 120));
+    }
+
+    function isValidBooking(data) {
+      return hasRequiredFields(['ownerId', 'serviceId', 'serviceName', 'darshanOrSevaDate', 'pilgrimCount', 'status', 'paymentStatus', 'officialUrl', 'createdAt', 'updatedAt'])
+        && hasOnlyAllowedFields([
+          'ownerId', 'serviceId', 'serviceName', 'bookingReference',
+          'darshanOrSevaDate', 'reportingTime', 'reportingLocation',
+          'pilgrimCount', 'status', 'paymentStatus', 'officialUrl',
+          'confirmationNotes', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == request.auth.uid
+        && data.serviceId is string && data.serviceId.size() >= 1 && data.serviceId.size() <= 80
+        && data.serviceName is string && data.serviceName.size() >= 1 && data.serviceName.size() <= 120
+        && data.darshanOrSevaDate is string && data.darshanOrSevaDate.size() >= 1 && data.darshanOrSevaDate.size() <= 40
+        && data.pilgrimCount is int && data.pilgrimCount >= 1 && data.pilgrimCount <= 10
+        && data.status in ['draft', 'in_progress', 'awaiting_payment', 'confirmed', 'failed', 'cancelled']
+        && data.paymentStatus in ['unpaid', 'pending_verification', 'paid', 'failed']
+        && isValidUrl(data.officialUrl)
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('bookingReference' in data) || data.bookingReference == null || (data.bookingReference is string && data.bookingReference.size() <= 80))
+        && (!('reportingTime' in data) || data.reportingTime == null || (data.reportingTime is string && data.reportingTime.size() <= 60))
+        && (!('reportingLocation' in data) || data.reportingLocation == null || (data.reportingLocation is string && data.reportingLocation.size() <= 120))
+        && (!('confirmationNotes' in data) || data.confirmationNotes == null || (data.confirmationNotes is string && data.confirmationNotes.size() <= 500));
+    }
+
+    function isValidNotificationSettings(data, userId) {
+      return hasRequiredFields(['ownerId', 'oneDayReminder', 'thirtyMinReminder', 'releaseLiveAlert', 'desktopEnabled', 'updatedAt'])
+        && hasOnlyAllowedFields(['ownerId', 'oneDayReminder', 'thirtyMinReminder', 'releaseLiveAlert', 'desktopEnabled', 'emailEnabled', 'telegramEnabled', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId
+        && data.oneDayReminder is bool
+        && data.thirtyMinReminder is bool
+        && data.releaseLiveAlert is bool
+        && data.desktopEnabled is bool
+        && (!('emailEnabled' in data) || data.emailEnabled is bool)
+        && (!('telegramEnabled' in data) || data.telegramEnabled is bool)
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    match /profiles/{profileId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated() && isValidProfile(request.resource.data);
+      allow update: if isAuthenticated() && resource.data.ownerId == request.auth.uid
+        && isValidProfile(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /bookings/{bookingId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated() && isValidBooking(request.resource.data);
+      allow update: if isAuthenticated() && resource.data.ownerId == request.auth.uid
+        && isValidBooking(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /notificationSettings/{userId} {
+      allow get: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidNotificationSettings(request.resource.data, userId);
+      allow update: if isOwner(userId) && isValidNotificationSettings(request.resource.data, userId)
+        && areImmutableFieldsUnchanged(['ownerId']);
+      allow delete: if isOwner(userId);
+    }
+  }
+}

@@ -25,8 +25,9 @@ interface Props {
 
 export const ReleaseCalendarView: React.FC<Props> = ({ releases, onSelectRelease }) => {
   const initialDate = useMemo(() => {
-    if (releases.length > 0) {
-      const d = new Date(releases[0].releaseDate);
+    const firstDated = releases.find((r) => Boolean(r.releaseDate));
+    if (firstDated?.releaseDate) {
+      const d = new Date(firstDated.releaseDate);
       if (!Number.isNaN(d.getTime())) return new Date(d.getFullYear(), d.getMonth(), 1);
     }
     const now = new Date();
@@ -45,9 +46,9 @@ export const ReleaseCalendarView: React.FC<Props> = ({ releases, onSelectRelease
   const eventsByDay = useMemo(() => {
     const map = new Map<string, Array<{ label: string; kind: 'release' | 'reg_deadline' | 'pay_deadline'; release: ReleaseAnnouncement }>>();
     for (const r of releases) {
-      if (r.releaseDate.startsWith(monthPrefix)) {
+      if (r.releaseDate && r.releaseDate.startsWith(monthPrefix)) {
         const list = map.get(r.releaseDate) || [];
-        list.push({ label: `${r.serviceName} (${r.releaseTime})`, kind: 'release', release: r });
+        list.push({ label: `${r.serviceName} (${r.releaseTime || 'TBD'})`, kind: 'release', release: r });
         map.set(r.releaseDate, list);
       }
       if (r.registrationDeadline && r.registrationDeadline.startsWith(monthPrefix)) {

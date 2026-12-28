@@ -410,6 +410,31 @@ export class AnnouncementMonitor {
     return row ? this.mapRow(row) : null;
   }
 
+  verifyAnnouncement(
+    id: string,
+    patch: { releaseDate: string; releaseTime: string; bookingMonth?: string; confirmationStatus?: 'confirmed' | 'tentative' }
+  ): ReleaseAnnouncement | null {
+    const existing = this.getAnnouncementById(id);
+    if (!existing) return null;
+    const now = nowIstIso();
+    const ts = buildIstTimestamp(patch.releaseDate, patch.releaseTime);
+    const status = patch.confirmationStatus || 'confirmed';
+    const bookingMonth = patch.bookingMonth || existing.bookingMonth;
+    const hash = this.computeHash(`${existing.serviceId}|${bookingMonth}|${patch.releaseDate}|${patch.releaseTime}|${status}`);
+
+    this.db
+      .prepare(
+        `UPDATE release_announcements
+         SET release_date = ?, release_time = ?, release_timestamp_ist = ?, booking_month = ?,
+             confirmation_status = ?, confidence_score = 1.0, content_hash = ?,
+             change_note = 'Verified by human reviewer.', updated_at = ?
+         WHERE id = ?`
+      )
+      .run(patch.releaseDate, patch.releaseTime, ts, bookingMonth, status, hash, now, id);
+
+    return this.getAnnouncementById(id);
+  }
+
   getReleaseHistory(releaseId?: string): Record<string, unknown>[] {
     if (releaseId) {
       return this.db
@@ -441,9 +466,9 @@ export class AnnouncementMonitor {
         a.rawText,
         a.language,
         a.bookingMonth,
-        a.releaseDate,
-        a.releaseTime,
-        a.releaseTimestampIst,
+        a.releaseDate || '',
+        a.releaseTime || '',
+        a.releaseTimestampIst || '',
         a.registrationDeadline || null,
         a.paymentDeadline || null,
         a.officialBookingUrl,
@@ -461,6 +486,9 @@ export class AnnouncementMonitor {
   }
 
   private mapRow(r: Record<string, unknown>): ReleaseAnnouncement {
+    const rd = r.release_date ? String(r.release_date) : '';
+    const rt = r.release_time ? String(r.release_time) : '';
+    const rts = r.release_timestamp_ist ? String(r.release_timestamp_ist) : '';
     return {
       id: String(r.id),
       serviceId: String(r.service_id),
@@ -470,9 +498,9 @@ export class AnnouncementMonitor {
       rawText: String(r.raw_text),
       language: r.language as ReleaseAnnouncement['language'],
       bookingMonth: String(r.booking_month),
-      releaseDate: String(r.release_date),
-      releaseTime: String(r.release_time),
-      releaseTimestampIst: String(r.release_timestamp_ist),
+      releaseDate: rd || null,
+      releaseTime: rt || null,
+      releaseTimestampIst: rts || null,
       registrationDeadline: r.registration_deadline ? String(r.registration_deadline) : null,
       paymentDeadline: r.payment_deadline ? String(r.payment_deadline) : null,
       officialBookingUrl: String(r.official_booking_url),
@@ -527,6 +555,10 @@ export class AnnouncementMonitor {
     baseUrl: string
   ): Array<{ title: string; body: string; link?: string; publishedAt?: string }> {
     const $ = cheerio.load(html);
+    const pagePublishedAt =
+      $('meta[property="article:published_time"]').attr('content') ||
+      $('meta[name="publish-date"]').attr('content') ||
+      undefined;
     const items: Array<{ title: string; body: string; link?: string; publishedAt?: string }> = [];
 
     $('article, .post, .news-item, .press-release, li').each((_, el) => {
@@ -536,6 +568,10 @@ export class AnnouncementMonitor {
 
       const heading = $(el).find('h1, h2, h3, h4, a').first().text().replace(/\s+/g, ' ').trim();
       const href = $(el).find('a').first().attr('href');
+      const timeAttr =
+        $(el).find('time').first().attr('datetime') ||
+        $(el).find('.entry-date, .post-date, time').first().text().trim() ||
+        pagePublishedAt;
       let link: string | undefined;
       if (href) {
         try {
@@ -548,6 +584,7 @@ export class AnnouncementMonitor {
         title: heading || text.slice(0, 90),
         body: text,
         link,
+        publishedAt: timeAttr || undefined,
       });
     });
 

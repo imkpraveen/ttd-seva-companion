@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import { chromium, Browser, Page } from 'playwright';
 import { config } from '../config/env.js';
 import { BookingProfile, BookingRecord } from '../types/domain.js';
 import { logger } from '../utils/logger.js';
@@ -37,7 +36,7 @@ export interface GuidedBookingSession {
 
 export class BookingAssistant {
   private sessions = new Map<string, GuidedBookingSession>();
-  private browsers = new Map<string, { browser: Browser; page: Page }>();
+  private browsers = new Map<string, { browser: { close: () => Promise<void> } }>();
 
   constructor(private readonly history: BookingHistoryManager) {}
 
@@ -56,11 +55,12 @@ export class BookingAssistant {
     officialUrl: string;
     profile?: BookingProfile | null;
     preferredDate?: string;
+    pilgrimCount?: number;
     launchBrowser?: boolean;
   }): Promise<{ session: GuidedBookingSession; booking: BookingRecord }> {
     const preferredDate = input.preferredDate || input.profile?.preferredDates?.[0] || 'Select on TTD portal';
     const preferredTimeSlot = input.profile?.preferredTimeSlots?.[0] || 'Morning (09:00 - 11:00 IST)';
-    const pilgrimCount = input.profile?.pilgrimCount ?? 2;
+    const pilgrimCount = Math.max(1, Math.min(10, input.pilgrimCount ?? input.profile?.pilgrimCount ?? 2));
     const reportingLocation = input.profile?.preferredReportingLocation || 'Tirumala / ATC';
 
     const booking = this.history.createBooking({
@@ -105,16 +105,16 @@ export class BookingAssistant {
 
     if (input.launchBrowser) {
       try {
+        const { chromium } = await import('playwright');
         const browser = await chromium.launch({ headless: config.playwrightHeadless });
         const context = await browser.newContext();
         const page = await context.newPage();
         await page.goto(session.officialUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
 
-        // Check for anti-bot / CAPTCHA gates without ever attempting to bypass them
         const content = await page.content();
         const hasBotGate = /captcha|cloudflare|verify you are human/i.test(content);
 
-        this.browsers.set(session.sessionId, { browser, page });
+        this.browsers.set(session.sessionId, { browser });
         session.mode = hasBotGate ? 'manual_guided' : 'playwright';
         session.checklist[0].completed = true;
         if (hasBotGate) {

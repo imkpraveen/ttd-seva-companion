@@ -1,3 +1,4 @@
+import { auth } from '../firebase';
 import {
   BookingProfile,
   BookingRecord,
@@ -10,9 +11,23 @@ import {
   WorkerHealth,
 } from '../types/domain';
 
+export interface KnowledgeArticle {
+  id: string;
+  category: string;
+  title: string;
+  summary: string;
+  details: string[];
+  officialCitation: { title: string; url: string };
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => null) : null;
   const resp = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(options?.headers || {}),
+    },
     ...options,
   });
   if (!resp.ok) {
@@ -24,6 +39,7 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   getHealth: () => request<{ ok: boolean; timezone: string; worker: WorkerHealth }>('/api/health'),
+  getKnowledge: () => request<KnowledgeArticle[]>('/api/knowledge'),
   getServices: () => request<TTDServiceItem[]>('/api/services'),
   toggleService: (id: string, enabled: boolean) =>
     request<TTDServiceItem>(`/api/services/${id}`, {
@@ -43,11 +59,6 @@ export const api = {
       '/api/releases/check',
       { method: 'POST' }
     ),
-  ingestAnnouncement: (payload: { title: string; rawText: string; sourceUrl?: string; isOfficial?: boolean }) =>
-    request<{ status: string; announcement?: ReleaseAnnouncement }>('/api/releases/ingest', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
 
   getSources: () => request<SourceCheckStatus[]>('/api/sources'),
 
@@ -80,6 +91,7 @@ export const api = {
     serviceName: string;
     officialUrl?: string;
     preferredDate?: string;
+    pilgrimCount?: number;
     launchBrowser?: boolean;
   }) =>
     request<{ session: GuidedBookingSession; booking: BookingRecord }>('/api/assistant/start', {
@@ -105,7 +117,10 @@ export const api = {
   askAgent: (query: string) =>
     request<{
       reply: string;
+      language: string;
       intent: string;
+      toolsUsed?: string[];
+      citations?: Array<{ title: string; url: string }>;
       suggestedAction?: {
         type: string;
         serviceId?: string;

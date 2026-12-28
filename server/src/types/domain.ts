@@ -6,7 +6,7 @@ export type ServiceCategory =
   | 'festival'
   | 'edip';
 
-export type ConfirmationStatus = 'confirmed' | 'tentative' | 'changed' | 'expired';
+export type ConfirmationStatus = 'confirmed' | 'tentative' | 'changed' | 'needs_verification' | 'expired';
 
 export type NotificationType =
   | 'one_day_before'
@@ -41,10 +41,10 @@ export interface ReleaseAnnouncement {
   title: string;
   rawText: string;
   language: 'en' | 'te' | 'bilingual';
-  bookingMonth: string; // e.g., "2027-01" or "January 2027"
-  releaseDate: string; // YYYY-MM-DD in Asia/Kolkata
-  releaseTime: string; // HH:mm in Asia/Kolkata
-  releaseTimestampIst: string; // ISO string with +05:30
+  bookingMonth: string;
+  releaseDate: string | null;
+  releaseTime: string | null;
+  releaseTimestampIst: string | null;
   registrationDeadline?: string | null;
   paymentDeadline?: string | null;
   officialBookingUrl: string;
